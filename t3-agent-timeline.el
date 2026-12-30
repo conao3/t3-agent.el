@@ -1292,7 +1292,7 @@ A window whose point is at the end of the buffer follows the end."
     (dolist (window following)
       (set-window-point window (point-max))
       (with-selected-window window
-        (ignore-errors (recenter -1))))
+        (condition-case nil (recenter -1) (error nil))))
     (set-buffer-modified-p nil)))
 
 (defun t3-agent-timeline-set-folded (timeline key folded)
@@ -1345,7 +1345,7 @@ The text that was shown first stays where it is on the screen."
       (when window
         (set-window-point window (point))
         (with-selected-window window
-          (ignore-errors (recenter 2)))))))
+          (condition-case nil (recenter 2) (error nil)))))))
 
 (defun t3-agent-timeline-show-diff (path text directory)
   "Show the diff TEXT of PATH in a buffer that visits files in DIRECTORY."

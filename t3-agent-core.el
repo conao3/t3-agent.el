@@ -120,7 +120,7 @@ exists already.  It never issues one."
 (defface t3-agent-done '((t :inherit success))
   "Face for finished work.")
 
-(defface t3-agent-heading '((t :inherit header-line :extend t))
+(defface t3-agent-heading '((t :inherit header-line))
   "Face for the header band of a message.")
 
 (defface t3-agent-role '((t :inherit (bold font-lock-function-name-face)))
@@ -197,7 +197,9 @@ empty array is [] and false is `:false'."
       (if (not (eq cached :missing))
           cached
         (puthash string
-                 (ignore-errors (float-time (encode-time (iso8601-parse string t))))
+                 (condition-case nil
+                     (float-time (encode-time (iso8601-parse string t)))
+                   (error nil))
                  t3-agent--time-cache)))))
 
 (defun t3-agent--age (string &optional now)
@@ -298,7 +300,9 @@ than the configured one."
   "Return the last error line that t3wire printed in OUTPUT, or nil."
   (seq-some (lambda (line)
               (when (string-prefix-p "{" line)
-                (let ((record (ignore-errors (t3-agent--parse-json line))))
+                (let ((record (condition-case nil
+                                  (t3-agent--parse-json line)
+                                (error nil))))
                   (and (equal (alist-get 'Type record) "error") record))))
             (reverse (split-string output "\n" t "[ \t\r]+"))))
 
