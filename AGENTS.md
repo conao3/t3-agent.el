@@ -6,7 +6,7 @@
 
 - `t3-agent.el`: the package header and the autoloaded commands (`t3-agent`, `t3-agent-project-threads`, `t3-agent-new-thread`, `t3-agent-insert-context`, `t3-agent-send-region`).
 - `t3-agent-core.el`: the only `defgroup`, the options and faces, servers, tokens, the `t3wire` runners (single calls and NDJSON streams), the server configuration, file name mapping, the shared project and thread lists, and the thread status.
-- `t3-agent-timeline.el`: turns the lines of `t3wire thread follow-events` into a timeline and draws it with foldable work, buttons and request cards. It runs no commands itself; buttons call `t3-agent-timeline-action-function`.
+- `t3-agent-timeline.el`: turns the lines of `t3wire thread follow-events` into a timeline and draws it with foldable work, Markdown, buttons and request cards. It also shows the diff of a file change (`t3-agent-diff-mode`). It runs no commands itself; buttons call `t3-agent-timeline-action-function`.
 - `t3-agent-list.el`: the thread list `*t3 threads*`.
 - `t3-agent-thread.el`: the thread buffer `*t3: <title>*`: following, answering requests, stopping runs, and visiting files, diffs and subagent threads.
 - `t3-agent-compose.el`: the composer for new threads and follow-ups, its payloads, and references to files.
@@ -52,11 +52,13 @@ nix develop --command make check
 ### Emacs Lisp
 
 - Prefix every symbol with `t3-agent-`; private symbols use `t3-agent--`.
-- Faces inherit from standard faces and set no colors.
+- Faces only inherit from standard faces: a `defface` has `:inherit` and no other attribute.
 - `C-c` with a letter and `F5` to `F9` belong to the user. The composer binds only `C-c C-<letter>`.
 - Asynchronous calls use vow. Only commands that need a list before they can ask wait, with `vow-wait`.
 - Drawing a timeline changes only the text that differs, so that point and the scroll position stay. Fold with symbols in a list as the `invisible` property, never with ellipsis entries in `buffer-invisibility-spec`.
-- Escape `%` with `t3-agent--escape-percent` in header lines.
+- Build header lines with `t3-agent--fit-header`, which cuts fields to the window width and escapes `%`, and key hints with `t3-agent--key-hint`. Elsewhere in a header line, escape `%` with `t3-agent--escape-percent`.
+- Rendered Markdown depends only on the text and on what `t3-agent-timeline--item-inputs` lists, because blocks with the same inputs are not drawn again. Look up anything else, such as whether a linked thread exists, when a button is pressed.
+- Code blocks run only the major modes of `t3-agent-timeline--code-modes`, without their hooks and as untrusted content. Never make a function name from the text of a message.
 - Do not write U+00B7, U+30FB, U+2014, U+00B6 or U+00A7 anywhere; marks and separators in the buffers are ASCII.
 - Keep the lower bound of `Package-Requires` in the CI matrix. The lower bound is the latest stable Emacs release at the time the package is created.
 - When a workflow or a `uses:` line changes, run `gh actions-lock` and commit `.github/workflows/actions.lock` together with the workflow.

@@ -62,7 +62,9 @@
   "Text that a shown thread contains, or nil.")
 
 (defvar-local t3-agent-list--project nil
-  "Root of the local project whose threads are shown, or nil for all.")
+  "The project whose threads are shown, or nil for all.
+It is the root of a local project, or (title . TITLE) for the projects
+with that title on the servers.")
 
 (defvar-local t3-agent-list--origin nil
   "Root of the local project from which the list was opened, or nil.")
@@ -84,6 +86,9 @@
 
 (defvar-local t3-agent-list--shown 0
   "Number of threads in the list.")
+
+(defvar-local t3-agent-list--width nil
+  "Window width for which the list was drawn.")
 
 
 ;;; Rows
@@ -134,15 +139,23 @@ A parent that runs answers the questions of its subagents itself."
 
 (defun t3-agent-list--project-ids (server)
   "Return the ids of the projects of SERVER that pass the project filter.
-Projects in the same directory win over those with the same name."
-  (let ((projects (t3-agent--shell-projects (plist-get server :name))))
+A local project matches those in the same directory, or else those with
+the same name."
+  (let ((projects (t3-agent--shell-projects (plist-get server :name)))
+        (title (and (consp t3-agent-list--project) (cdr t3-agent-list--project))))
     (mapcar (lambda (project) (alist-get 'id project))
-            (or (seq-filter (lambda (project)
-                              (t3-agent--project-matches-p server project t3-agent-list--project))
-                            projects)
-                (seq-filter (lambda (project)
-                              (t3-agent--project-named-p project t3-agent-list--project))
-                            projects)))))
+            (if title
+                (seq-filter (lambda (project) (equal (alist-get 'title project) title)) projects)
+              (t3-agent-list--local-projects server projects)))))
+
+(defun t3-agent-list--local-projects (server projects)
+  "Return those of the PROJECTS of SERVER that are the local project shown."
+  (or (seq-filter (lambda (project)
+                    (t3-agent--project-matches-p server project t3-agent-list--project))
+                  projects)
+      (seq-filter (lambda (project)
+                    (t3-agent--project-named-p project t3-agent-list--project))
+                  projects)))
 
 (defun t3-agent-list--settled-p (thread)
   "Return non-nil when THREAD is settled."
@@ -213,6 +226,14 @@ The status comes first, so that a narrow window still shows it."
                                  (alist-get 'tags thread))))
      " ")))
 
+(defun t3-agent-list--fit-title (title)
+  "Return the column text TITLE cut to the width that the window leaves.
+The whole text stays in the tooltip."
+  (propertize (if t3-agent-list--width
+                  (t3-agent--cut title (t3-agent-list--title-width))
+                title)
+              'help-echo (substring-no-properties title)))
+
 (defun t3-agent-list--entry (row)
   "Return the `tabulated-list-entries' element of ROW."
   (let* ((thread (t3-agent-list--row-thread row))
@@ -221,20 +242,21 @@ The status comes first, so that a narrow window still shows it."
          (dim (or (alist-get 'archivedAt thread)
                   (and (t3-agent-list--settled-p thread)
                        (eq (t3-agent-list--row-status row) 'ready))))
-         (cells (list (propertize (or (nth 0 status) "") 'face (or (nth 2 status) 'default))
-                      (propertize (t3-agent-list--row-server row) 'face 't3-agent-server)
-                      (propertize (or (alist-get 'title (t3-agent-list--row-project row)) "")
-                                  'face 't3-agent-project)
-                      (or (t3-agent--get thread 'modelSelection 'model) "")
-                      (propertize (t3-agent--age updated) 'face 't3-agent-dim
-                                  'help-echo updated)
-                      (t3-agent-list--title row))))
+         (cells (append
+                 (list (propertize (or (nth 0 status) "") 'face (or (nth 2 status) 'default)))
+                 (when (t3-agent-list--host-column-p)
+                   (list (propertize (t3-agent-list--row-server row) 'face 't3-agent-server)))
+                 (list (propertize (or (alist-get 'title (t3-agent-list--row-project row)) "")
+                                   'face 't3-agent-project)
+                       (copy-sequence (or (t3-agent--get thread 'modelSelection 'model) ""))
+                       (propertize (t3-agent--age updated) 'face 't3-agent-dim
+                                   'help-echo updated)
+                       (t3-agent-list--fit-title (t3-agent-list--title row))))))
+    (when dim
+      (dolist (cell cells)
+        (put-text-property 0 (length cell) 'face 't3-agent-settled cell)))
     (list (cons (t3-agent-list--row-server row) (alist-get 'id thread))
-          (vconcat (if dim
-                       (mapcar (lambda (cell)
-                                 (propertize (substring-no-properties cell) 'face 't3-agent-settled))
-                               cells)
-                     cells)))))
+          (vconcat cells))))
 
 (defun t3-agent-list--newer-p (entry other)
   "Return non-nil when the thread of ENTRY changed after that of OTHER."
@@ -268,8 +290,10 @@ The status comes first, so that a narrow window still shows it."
                    (unless t3-agent-list--settled "unsettled")
                    (when t3-agent-list--server (concat "server:" t3-agent-list--server))
                    (when t3-agent-list--project
-                     (concat "project:" (file-name-nondirectory
-                                         (directory-file-name t3-agent-list--project))))
+                     (concat "project:"
+                             (if (consp t3-agent-list--project) (cdr t3-agent-list--project)
+                               (file-name-nondirectory
+                                (directory-file-name t3-agent-list--project)))))
                    (when t3-agent-list--filter (format "\"%s\"" t3-agent-list--filter))))
    " "))
 
@@ -280,9 +304,32 @@ The status comes first, so that a narrow window still shows it."
       (concat "  " (propertize (t3-agent--escape-percent (format "[%s]" text))
                                'face 't3-agent-attention)))))
 
+(defun t3-agent-list--states ()
+  "Return the states of the connections to the servers that are shown."
+  (seq-keep (lambda (server)
+              (when-let* ((shell (gethash (plist-get server :name) t3-agent--shells)))
+                (t3-agent--shell-state shell)))
+            (t3-agent-list--visible-servers)))
+
+(defun t3-agent-list--empty-text ()
+  "Return the line that explains why the list has no thread."
+  (pcase-let ((`(,text ,key ,action)
+               (cond ((memq 'connecting (t3-agent-list--states)) '("Loading threads..."))
+                     (t3-agent-list--filter '("No threads match filter." "F" "to clear filter"))
+                     (t3-agent-list--project
+                      '("No threads match filter." "p" "to show all projects"))
+                     (t3-agent-list--server '("No threads match filter." "H" "to change the server"))
+                     (t3-agent-list--archived
+                      '("No archived threads." "A" "to return to active threads"))
+                     ((not t3-agent-list--settled)
+                      '("No unsettled threads." "S" "to show settled threads"))
+                     (t '("No threads yet." "c" "to start a new thread")))))
+    (concat (propertize (concat text (when key "  (Press ")) 'face 't3-agent-dim)
+            (when key (t3-agent--key-hint key (concat action ".)") " ")))))
+
 (defun t3-agent-list--footer ()
   "Return the lines below the last thread."
-  (let ((lines nil) (busy nil) (older 0))
+  (let ((empty (zerop t3-agent-list--shown)) (lines nil) (errors nil) (older 0))
     (dolist (server (t3-agent-list--visible-servers))
       (let* ((name (plist-get server :name))
              (shell (gethash name t3-agent--shells)))
@@ -290,38 +337,84 @@ The status comes first, so that a narrow window still shows it."
           (cl-incf older (t3-agent--tables-older (t3-agent--shell-tables shell)))
           (pcase (t3-agent--shell-state shell)
             ('connecting
-             (setq busy t)
-             (push (propertize (if (cdr (t3-agent--servers))
-                                   (format "Connecting to %s..." name)
-                                 "Connecting...")
-                               'face 't3-agent-dim)
-                   lines))
+             (unless empty
+               (push (propertize (if (cdr (t3-agent--servers))
+                                     (format "Connecting to %s..." name)
+                                   "Connecting...")
+                                 'face 't3-agent-dim)
+                     lines)))
             ((or 'failed 'retrying)
-             (setq busy t)
              (push (propertize (format "%s: %s" name (or (t3-agent--shell-error shell) "stopped"))
                                'face 't3-agent-failed)
-                   lines))))))
-    (when (and (zerop t3-agent-list--shown) (not busy))
-      (push (propertize (if (string-empty-p (t3-agent-list--filter-text)) "No threads."
-                          "No threads match filter.")
-                        'face 't3-agent-dim)
-            lines))
-    (when (and (> older 0) t3-agent-list--settled (not t3-agent-list--archived) (not busy))
+                   errors))))))
+    (when empty
+      (push (t3-agent-list--empty-text) lines))
+    (setq lines (append errors lines))
+    (when (and (> older 0) t3-agent-list--settled (not t3-agent-list--archived)
+               (seq-every-p (lambda (state) (eq state 'live)) (t3-agent-list--states)))
       (push (propertize (format "%d older settled threads are not listed." older)
                         'face 't3-agent-dim)
             lines))
     (mapconcat (lambda (line) (concat line "\n")) (nreverse lines) "")))
 
 (defun t3-agent-list--mode-line ()
-  "Return the state of the list for the mode line."
-  (let ((states (mapcar (lambda (server)
-                          (when-let* ((shell (gethash (plist-get server :name) t3-agent--shells)))
-                            (t3-agent--shell-state shell)))
-                        (t3-agent-list--visible-servers))))
-    (cond ((memq 'failed states) ":error")
-          ((memq 'retrying states) ":reconnecting")
-          ((memq 'connecting states) ":connecting")
-          (t (format ":%d" t3-agent-list--shown)))))
+  "Return the number of threads, the filters and the errors for the mode line."
+  (let* ((states (t3-agent-list--states))
+         (failed (seq-count (lambda (state) (eq state 'failed)) states))
+         (tags (delq nil (list (when t3-agent-list--archived "archived")
+                               (unless t3-agent-list--settled "unsettled")
+                               (when (or t3-agent-list--filter t3-agent-list--project
+                                         t3-agent-list--server)
+                                 "filter")))))
+    (concat (format ":%d" t3-agent-list--shown)
+            (when tags (format " [%s]" (string-join tags " ")))
+            (cond ((> failed 0) (format " (%d %s)" failed (if (= failed 1) "error" "errors")))
+                  ((memq 'retrying states) " (reconnecting)")
+                  ((memq 'connecting states) " (connecting)")))))
+
+
+;;; Columns
+
+(defun t3-agent-list--host-column-p ()
+  "Return non-nil when the list says on which server a thread is."
+  (and (cdr (t3-agent--servers)) t))
+
+(defun t3-agent-list--format ()
+  "Return the columns for the servers and the width of the window."
+  (let ((narrow (and t3-agent-list--width (< t3-agent-list--width 105))))
+    (vconcat [("St" 2 nil)]
+             (when (t3-agent-list--host-column-p) [("Host" 10 t)])
+             `[("Project" ,(if narrow 14 16) t)
+               ("Model" ,(if narrow 18 20) t)
+               ("Age" 5 t3-agent-list--newer-p)
+               ("Title" 0 t3-agent-list--title-before-p)])))
+
+(defun t3-agent-list--title-width ()
+  "Return how many columns the window leaves for the title."
+  (max 10 (- t3-agent-list--width 1
+             (seq-reduce (lambda (sum column) (+ sum 1 (nth 1 column)))
+                         (butlast (append tabulated-list-format nil)) 0))))
+
+(defun t3-agent-list--fit-columns ()
+  "Choose the columns for the window that shows the list."
+  (setq t3-agent-list--width (t3-agent--window-width))
+  (let ((format (t3-agent-list--format)))
+    (unless (equal format tabulated-list-format)
+      (setq tabulated-list-format format)
+      (unless (assoc (car tabulated-list-sort-key) (append format nil))
+        (setq tabulated-list-sort-key '("Age" . nil)))
+      (tabulated-list-init-header)
+      (t3-agent-list--complete-header))))
+
+(defun t3-agent-list--resized (window)
+  "Draw the list again when the width of its WINDOW changed."
+  (with-current-buffer (window-buffer window)
+    (when (and (derived-mode-p 't3-agent-list-mode)
+               (not (equal t3-agent-list--width (t3-agent--window-width))))
+      (t3-agent-list--schedule))))
+
+
+;;; Printing
 
 (defun t3-agent-list--goto (id line)
   "Move to the row ID, or to LINE when there is no such row."
@@ -352,6 +445,7 @@ Sorting, for one, removes the filters from the header and the footer."
     (setq t3-agent-list--draw-timer nil))
   (let* ((inhibit-read-only t)
          (t3-agent-list--drawing t)
+         (_ (t3-agent-list--fit-columns))
          (rows (seq-mapcat #'t3-agent-list--server-rows (t3-agent-list--visible-servers)))
          (id (tabulated-list-get-id))
          (line (line-number-at-pos))
@@ -469,13 +563,28 @@ The title, project, model, tags and id of a thread count."
   (setq t3-agent-list--filter (unless (string-blank-p text) (string-trim text)))
   (t3-agent-list--draw))
 
+(defun t3-agent-list--read-project ()
+  "Read the title of a project on the servers that are shown."
+  (let ((titles (seq-uniq
+                 (seq-mapcat (lambda (server)
+                               (seq-keep (lambda (project) (alist-get 'title project))
+                                         (t3-agent--shell-projects (plist-get server :name))))
+                             (t3-agent-list--visible-servers)))))
+    (unless titles
+      (user-error "No projects are known yet"))
+    (let ((title (completing-read "Project: " titles nil t)))
+      (when (string-empty-p title)
+        (user-error "No project was chosen"))
+      (cons 'title title))))
+
 (defun t3-agent-list-toggle-project ()
-  "Show only the threads of the current project, or all again."
+  "Show only the threads of one project, or all again.
+That is the project from which the list was opened, or else one that you
+choose."
   (interactive)
   (setq t3-agent-list--project
         (unless t3-agent-list--project
-          (or t3-agent-list--origin
-              (user-error "The list was not opened from a project"))))
+          (or t3-agent-list--origin (t3-agent-list--read-project))))
   (t3-agent-list--draw))
 
 (defun t3-agent-list-cycle-server ()
@@ -533,7 +642,7 @@ Point moves to the next thread at once."
   (interactive)
   (t3-agent-compose-new-thread
    (or t3-agent-list--server (car (tabulated-list-get-id)))
-   (or t3-agent-list--project t3-agent-list--origin)))
+   (if (stringp t3-agent-list--project) t3-agent-list--project t3-agent-list--origin)))
 
 (defun t3-agent-list--revert (&rest _)
   "Connect to the servers again; with a prefix argument, read all lists anew."
@@ -585,12 +694,7 @@ approval, `?' waits for an answer, `*' runs, `~' waits for other work,
 
 \\{t3-agent-list-mode-map}"
   :interactive nil
-  (setq tabulated-list-format [("St" 2 nil)
-                               ("Host" 10 t)
-                               ("Project" 16 t)
-                               ("Model" 20 t)
-                               ("Age" 5 t3-agent-list--newer-p)
-                               ("Title" 0 t3-agent-list--title-before-p)]
+  (setq tabulated-list-format (t3-agent-list--format)
         tabulated-list-padding 0
         tabulated-list-sort-key '("Age" . nil))
   (tabulated-list-init-header)
@@ -600,6 +704,8 @@ approval, `?' waits for an answer, `*' runs, `~' waits for other work,
               t3-agent--shell-function #'t3-agent-list--schedule)
   (hl-line-mode 1)
   (add-hook 'after-change-functions #'t3-agent-list--changed nil t)
+  (add-hook 'window-size-change-functions #'t3-agent-list--resized nil t)
+  (add-hook 'window-buffer-change-functions #'t3-agent-list--resized nil t)
   (add-hook 'kill-buffer-hook #'t3-agent-list--stop-timers nil t)
   (add-hook 'change-major-mode-hook #'t3-agent-list--stop-timers nil t)
   (setq t3-agent-list--clock (run-with-timer 10 10 #'t3-agent-list--tick (current-buffer))))

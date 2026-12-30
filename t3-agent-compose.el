@@ -424,6 +424,7 @@ A message to a running thread waits for its turn with `auto' and
             t3-agent-compose--selection nil
             t3-agent-compose--root root)
       (t3-agent--shell-follow name)
+      (t3-agent-compose--read-config)
       (t3-agent-compose--guess-project (list name)))
     (force-mode-line-update)))
 
@@ -450,7 +451,8 @@ A project in the same directory wins over one with the same name."
                             (lambda (_ project) (t3-agent--project-named-p project root))))))
     (setq t3-agent-compose--server (car found)
           t3-agent-compose--project-id (cdr found)
-          t3-agent-compose--root nil)))
+          t3-agent-compose--root nil)
+    (t3-agent-compose--read-config)))
 
 
 ;;; References to files
@@ -569,26 +571,71 @@ With a prefix argument SNIPPET, insert the text too."
 
 ;;; Mode
 
+(defun t3-agent-compose--mode-text ()
+  "Return where a new thread works and what it may do, or the delivery."
+  (if t3-agent-compose--thread-id
+      (symbol-name t3-agent-compose--delivery)
+    (format "%s (%s)"
+            (if (eq t3-agent-compose--workspace 'root) "in project" "in worktree")
+            (t3-agent-compose--runtime-mode (t3-agent--server t3-agent-compose--server)))))
+
+(defun t3-agent-compose--server-text ()
+  "Return the name of the server, or an empty string for the only one."
+  (or (and (cdr (t3-agent--servers)) t3-agent-compose--server) ""))
+
+(defun t3-agent-compose--mode-line ()
+  "Return the name of the server for the mode line, or an empty string."
+  (let ((name (t3-agent--escape-percent (t3-agent-compose--server-text))))
+    (if (string-empty-p name) "" (concat ":" name))))
+
+(defun t3-agent-compose--hints ()
+  "Return the key hints of the composer, longest first.
+Every hint keeps its full key sequence so none reads as a bare key."
+  (let ((keys '(("C-c C-c" "send") ("C-c C-k" "cancel")
+                ("C-c C-m" "model") ("C-c C-q" "mode"))))
+    (cons (mapconcat (pcase-lambda (`(,key ,label))
+                       (t3-agent--key-hint key label " "))
+                     keys " ")
+          (cl-loop for count from (length keys) downto 1
+                   collect (mapconcat (lambda (entry) (apply #'t3-agent--key-hint entry))
+                                      (seq-take keys count) " ")))))
+
 (defun t3-agent-compose--header ()
-  "Return the header line of the composer."
-  (let* ((new (null t3-agent-compose--thread-id))
+  "Return the header line of the composer, which fits into its window."
+  (let* ((width (t3-agent--window-width))
+         (new (null t3-agent-compose--thread-id))
+         (project (alist-get 'title (t3-agent-compose--project)))
          (selection (t3-agent-compose--current-selection))
-         (parts (list (propertize (if new "New thread" (or t3-agent-compose--title "Message"))
-                                  'face 't3-agent-strong)
-                      (propertize (or t3-agent-compose--server "") 'face 't3-agent-server)
-                      (when new
-                        (propertize (or (alist-get 'title (t3-agent-compose--project))
-                                        "no project (C-c C-o)")
-                                    'face 't3-agent-project))
-                      (if selection (t3-agent--selection-label selection) "default model")
-                      (if new
-                          (if (eq t3-agent-compose--workspace 'root) "in project" "in worktree")
-                        (symbol-name t3-agent-compose--delivery))
-                      (if t3-agent-compose--sending
-                          (propertize "Sending..." 'face 't3-agent-running)
-                        (propertize "C-c C-c send | C-c C-m model | C-c C-q mode | C-c C-k cancel"
-                                    'face 't3-agent-dim)))))
-    (concat " " (t3-agent--escape-percent (string-join (delq nil parts) " | ")))))
+         (model (if selection (t3-agent--selection-label selection) "default"))
+         (hints (if t3-agent-compose--sending
+                    (list (propertize "Sending..." 'face 't3-agent-running))
+                  (t3-agent-compose--hints))))
+    (t3-agent--fit-header
+     width
+     (list (if new (cons (propertize "New thread" 'face 't3-agent-strong) 0)
+             (cons (propertize (t3-agent--one-line (or t3-agent-compose--title "Message") width)
+                               'face 't3-agent-strong)
+                   20))
+           (when new
+             (if project (cons (propertize project 'face 't3-agent-project) 12)
+               (list (t3-agent--key-hint "C-c C-o" "project"))))
+           (cons model (if selection 16 0))
+           ;; The mode line names the server too, so it may go away here.
+           (cons (propertize (t3-agent-compose--server-text) 'face 't3-agent-server) 0)
+           (list (t3-agent-compose--mode-text)))
+     (or (cdr hints) hints)
+     (car hints))))
+
+(defun t3-agent-compose--read-config ()
+  "Read the settings of the server, which name the mode of new threads."
+  (let ((buffer (current-buffer)))
+    (vow-catch
+     (vow-then (t3-agent--config (t3-agent--server t3-agent-compose--server))
+               (lambda (_)
+                 (when (buffer-live-p buffer)
+                   (with-current-buffer buffer (force-mode-line-update)))))
+     ;; Sending the message reads them again and reports an error.
+     #'ignore)))
 
 (defun t3-agent-compose--shell-changed ()
   "Look for the project of a new thread after a list changed."
@@ -613,7 +660,8 @@ With a prefix argument SNIPPET, insert the text too."
 
 \\{t3-agent-compose-mode-map}"
   :interactive nil
-  (setq header-line-format '(:eval (t3-agent-compose--header)))
+  (setq header-line-format '(:eval (t3-agent-compose--header))
+        mode-line-process '(:eval (t3-agent-compose--mode-line)))
   (setq-local t3-agent--shell-function #'t3-agent-compose--shell-changed)
   (visual-line-mode 1))
 
@@ -628,7 +676,7 @@ With a prefix argument SNIPPET, insert the text too."
 (defun t3-agent-compose-open (name thread-id title)
   "Open the composer for THREAD-ID, called TITLE, on the server NAME."
   (let ((buffer (or (t3-agent-compose--find name thread-id)
-                    (generate-new-buffer (format "*t3 compose: %s*" title)))))
+                    (generate-new-buffer (format "*t3 compose: %s*" (t3-agent--buffer-title title))))))
     (with-current-buffer buffer
       (unless (derived-mode-p 't3-agent-compose-mode)
         (t3-agent-compose-mode)
@@ -649,7 +697,8 @@ Without NAME, use the first server that has such a project."
         (t3-agent-compose-mode)
         (setq t3-agent-compose--server (or name (car (t3-agent--server-names))))
         (dolist (server (if name (list name) (t3-agent--server-names)))
-          (t3-agent--shell-follow server)))
+          (t3-agent--shell-follow server))
+        (t3-agent-compose--read-config))
       (when (and root (string-empty-p (t3-agent-compose--text)))
         (setq t3-agent-compose--root root)
         (t3-agent-compose--guess-project (if name (list name) (t3-agent--server-names)))))

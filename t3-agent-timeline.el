@@ -34,6 +34,8 @@
 (require 'diff-mode)
 (require 'seq)
 (require 'subr-x)
+(require 'treesit)
+(require 'url-util)
 (require 't3-agent-core)
 
 (cl-defstruct (t3-agent-timeline (:constructor t3-agent-timeline--make) (:copier nil))
@@ -497,42 +499,410 @@ A file name needs an extension, and a directory or a line number."
   "Make the text from START to END a button with PROPERTIES."
   (apply #'make-text-button start end 'face 't3-agent-button 'follow-link t properties))
 
-(defun t3-agent-timeline--format-text (text)
-  "Return the message TEXT with faces for markdown and buttons for files."
+(defun t3-agent-timeline--linkify (text)
+  "Return TEXT with buttons for the URLs and file names in it.
+Text that is a button or a code block already stays as it is, and a name
+ends where the face changes."
   (with-temp-buffer
     (insert text)
-    (pcase-dolist (`(,regexp . ,face) '(("^#+ .*$" . t3-agent-strong)
-                                        ("\\*\\*[^*\n]+\\*\\*" . t3-agent-strong)
-                                        ("^>.*$" . t3-agent-dim)
-                                        ("`[^`\n]+`" . t3-agent-code)
-                                        ("^```.*$" . t3-agent-dim)))
-      (goto-char (point-min))
-      (while (re-search-forward regexp nil t)
-        (put-text-property (match-beginning 0) (match-end 0) 'face face)))
     (goto-char (point-min))
     (while (re-search-forward "\\(https?://[^][ \t\n<>\"'`)]+\\)\\|[A-Za-z0-9_@+./~:-]+" nil t)
-      (let ((start (match-beginning 0))
-            (end (match-end 0))
-            (url (match-string 1)))
-        (while (and (> end start) (memq (char-before end) '(?. ?, ?:)))
-          (cl-decf end))
-        (let ((token (buffer-substring-no-properties start end)))
-          (if url
-              (t3-agent-timeline--button-region
-               start end 'help-echo "Open this link"
-               'action (lambda (_) (browse-url token)))
-            (when-let* ((path (t3-agent-timeline--parse-path token)))
-              (t3-agent-timeline--button-region
-               start end 'help-echo "Visit this file" 'action #'t3-agent-timeline--act
-               't3-agent-action (list 'visit (car path) (cdr path))))))))
+      (let* ((start (match-beginning 0))
+             (end (min (match-end 0)
+                       (next-single-property-change start 'face nil (point-max))
+                       (next-single-property-change start 'button nil (point-max))))
+             (url (match-beginning 1)))
+        (goto-char end)
+        (unless (or (get-text-property start 'button)
+                    (get-text-property start 't3-agent-code-block))
+          (while (and (> end start) (memq (char-before end) '(?. ?, ?:)))
+            (cl-decf end))
+          (let ((token (buffer-substring-no-properties start end)))
+            (if url
+                (t3-agent-timeline--button-region
+                 start end 'help-echo "Open this link"
+                 'action (lambda (_) (browse-url token)))
+              (when-let* ((path (t3-agent-timeline--parse-path token)))
+                (t3-agent-timeline--button-region
+                 start end 'help-echo "Visit this file" 'action #'t3-agent-timeline--act
+                 't3-agent-action (list 'visit (car path) (cdr path)))))))))
     (buffer-string)))
+
+
+;;; Markdown
+
+(defconst t3-agent-timeline--code-modes
+  '((("bash" "sh" "shell" "zsh") sh-mode)
+    (("c" "h") c-mode)
+    (("clojure" "clj" "cljs" "edn") clojure-mode)
+    (("cpp" "c++" "cc" "hpp") c++-mode)
+    (("css") css-mode)
+    (("diff" "patch") diff-mode)
+    (("elisp" "emacs-lisp" "el") emacs-lisp-mode)
+    (("go" "golang") (go-ts-mode go) go-mode)
+    (("html" "svg" "xml") html-mode)
+    (("ini" "conf") conf-mode)
+    (("java") java-mode)
+    (("javascript" "js" "jsx" "mjs") (js-ts-mode javascript jsdoc) js-mode)
+    (("json" "jsonc" "ndjson") (json-ts-mode json) js-json-mode js-mode)
+    (("lisp" "common-lisp") lisp-mode)
+    (("lua") (lua-ts-mode lua) lua-mode)
+    (("make" "makefile") makefile-gmake-mode)
+    (("nix") nix-mode)
+    (("python" "py") (python-ts-mode python) python-mode)
+    (("ruby" "rb") ruby-mode)
+    (("rust" "rs") (rust-ts-mode rust) rust-mode)
+    (("scheme") scheme-mode)
+    (("sql") sql-mode)
+    (("toml") (toml-ts-mode toml) conf-toml-mode)
+    (("tsx") (tsx-ts-mode tsx) js-mode)
+    (("typescript" "ts") (typescript-ts-mode typescript) js-mode)
+    (("yaml" "yml") (yaml-ts-mode yaml) yaml-mode conf-colon-mode))
+  "Major modes for the languages of code blocks, as (LANGUAGES MODE...).
+The first MODE that exists is used.  A mode for tree-sitter is a list of
+the mode and the grammars that it needs.  Only these modes ever run, no
+matter what a message names.")
+
+(defvar t3-agent-timeline--code-cache (make-hash-table :test #'equal)
+  "Code blocks with their faces, by (MODE . CODE).")
+
+(defun t3-agent-timeline--code-mode (language)
+  "Return the major mode for code in LANGUAGE, or nil."
+  (let ((name (downcase language)))
+    (seq-some (lambda (candidate)
+                (pcase candidate
+                  (`(,mode . ,grammars) (and (fboundp mode) (treesit-ready-p grammars t) mode))
+                  (mode (and (fboundp mode) mode))))
+              (cdr (seq-find (lambda (entry) (member name (car entry)))
+                             t3-agent-timeline--code-modes)))))
+
+(defun t3-agent-timeline--mode-faces (code mode)
+  "Return CODE with the faces of the major MODE, or nil if that fails.
+The code comes from a server, so nothing that it names is read or run."
+  (condition-case nil
+      (let ((diff-font-lock-syntax nil)
+            (treesit-auto-install-grammar 'never)
+            (enable-local-variables nil)
+            (inhibit-message t)
+            (message-log-max nil))
+        (with-temp-buffer
+          (setq-local untrusted-content t)
+          (insert code)
+          (delay-mode-hooks (funcall mode))
+          (font-lock-ensure)
+          (let ((text (buffer-substring-no-properties (point-min) (point-max)))
+                (position (point-min)))
+            (while (< position (point-max))
+              (let ((next (next-single-property-change position 'face nil (point-max))))
+                (when-let* ((face (get-text-property position 'face)))
+                  (put-text-property (1- position) (1- next) 'face face text))
+                (setq position next)))
+            text)))
+    (error nil)))
+
+(defun t3-agent-timeline--fontify-code (code language)
+  "Return CODE with the faces of LANGUAGE, or with one face for all code."
+  (let* ((mode (and (< (length code) 50000) (t3-agent-timeline--code-mode language)))
+         (key (cons mode code)))
+    (or (and mode
+             (or (gethash key t3-agent-timeline--code-cache)
+                 (when-let* ((text (t3-agent-timeline--mode-faces code mode)))
+                   (when (> (hash-table-count t3-agent-timeline--code-cache) 200)
+                     (clrhash t3-agent-timeline--code-cache))
+                   (puthash key text t3-agent-timeline--code-cache))))
+        (propertize code 'face 't3-agent-code))))
+
+(defun t3-agent-timeline--code-block (lines info closed)
+  "Return the code LINES of a fenced block whose fence names INFO.
+A block that is not CLOSED is still being written, so it waits for the
+faces of its language."
+  (let ((language (if (string-match "\\`[ \t{.]*\\([^] \t,{}]+\\)" info) (match-string 1 info) ""))
+        (code (string-join lines "\n")))
+    (concat (propertize (if (string-empty-p language) "----"
+                          (truncate-string-to-width language 40 nil nil "..."))
+                        'face 't3-agent-dim 't3-agent-code-block t)
+            (unless (string-empty-p code)
+              (concat "\n"
+                      (propertize (t3-agent-timeline--fontify-code code (if closed language ""))
+                                  'line-prefix "  " 'wrap-prefix "  "
+                                  't3-agent-code-block t))))))
+
+(defun t3-agent-timeline--blank-char-p (char)
+  "Return non-nil when CHAR is nil or white space."
+  (memq char '(nil ?\s ?\t ?\n ?\u3000)))
+
+(defun t3-agent-timeline--word-char-p (char)
+  "Return non-nil when a single asterisk next to CHAR is part of a name.
+Japanese and Chinese have no spaces between words, so only ASCII counts."
+  (and char (or (<= ?a char ?z) (<= ?A char ?Z) (<= ?0 char ?9) (memq char '(?_ ?/)))))
+
+(defun t3-agent-timeline--code-span-end (ticks)
+  "Return the start of the next run of exactly TICKS backticks, or nil."
+  (save-excursion
+    (let ((found nil))
+      (while (and (not found) (re-search-forward "`+" nil t))
+        (when (= ticks (- (match-end 0) (match-beginning 0)))
+          (setq found (match-beginning 0))))
+      found)))
+
+(defun t3-agent-timeline--inline-code (start end)
+  "Return (TEXT . END) for the code span that the backticks from START to END open."
+  (when-let* ((close (t3-agent-timeline--code-span-end (- end start))))
+    (let ((code (buffer-substring end close)))
+      (when (string-match "\\` \\(.*[^ ].*\\) \\'" code)
+        (setq code (match-string 1 code)))
+      (cons (propertize code 'face 't3-agent-code) (+ close (- end start))))))
+
+(defun t3-agent-timeline--emphasis-end (width)
+  "Return the end of the text that a run of WIDTH asterisks before point opens.
+Skip code spans and the emphasis inside the text."
+  (save-excursion
+    (let ((found nil) (inner nil))
+      (while (and (not found) (re-search-forward "\\\\[*`]\\|`+\\|\\*+" nil t))
+        (let* ((start (match-beginning 0))
+               (end (match-end 0))
+               (run (- end start)))
+          (pcase (char-after start)
+            (?` (when-let* ((close (t3-agent-timeline--code-span-end run)))
+                  (goto-char (+ close run))))
+            (?* (let ((closes (not (or (t3-agent-timeline--blank-char-p (char-before start))
+                                       (if (= width 1)
+                                           (t3-agent-timeline--word-char-p (char-after end))
+                                         (eq (char-after end) ?/))))))
+                  (cond ((and closes (or (= run width) (and inner (= run 3))))
+                         (setq found (- end width)))
+                        ((= run (- 3 width)) (setq inner (not inner)))))))))
+      found)))
+
+(defun t3-agent-timeline--inline-emphasis (start end)
+  "Return (TEXT . END) for the emphasis that the asterisks from START to END open."
+  (let ((width (- end start))
+        (before (char-before start)))
+    (when-let* ((_ (and (<= width 3)
+                        (not (t3-agent-timeline--blank-char-p (char-after end)))
+                        (not (if (= width 1) (t3-agent-timeline--word-char-p before)
+                               (eq before ?/)))))
+                (close (t3-agent-timeline--emphasis-end width))
+                (text (t3-agent-timeline--inline (buffer-substring end close))))
+      (when (/= width 2) (setq text (t3-agent-timeline--add-face text 't3-agent-emphasis)))
+      (when (/= width 1) (setq text (t3-agent-timeline--add-face text 't3-agent-strong)))
+      (cons text (+ close width)))))
+
+(defun t3-agent-timeline--file-target (target)
+  "Return the (PATH . LINE) that the link TARGET names, or nil.
+TARGET is a file URL without a host, or a file name.  A line follows as
+#L10, #L10-L20 or :10."
+  (let ((line nil) (name target))
+    (when (string-match "#L\\([0-9]+\\)\\(?:C[0-9]+\\)?\\(?:-L?[0-9]+\\(?:C[0-9]+\\)?\\)?\\'" name)
+      (setq line (string-to-number (match-string 1 name))
+            name (substring name 0 (match-beginning 0))))
+    (cond ((string-prefix-p "file:///" name)
+           (cons (decode-coding-string (url-unhex-string (substring name 7)) 'utf-8) line))
+          ((string-search ":" (replace-regexp-in-string ":[0-9]+\\(?:[-:][0-9]+\\)?\\'" "" name)) nil)
+          ((t3-agent-timeline--parse-path (if line (format "%s:%d" name line) name))))))
+
+(defun t3-agent-timeline--link-button (label target)
+  "Return a button LABEL that opens the link TARGET, or nil for other targets."
+  (let ((case-fold-search t))
+    (cond ((string-match-p "\\`https?://." target)
+           (make-text-button (copy-sequence label) nil
+                             'face 't3-agent-button 'follow-link t 'help-echo target
+                             'action (lambda (_) (browse-url target))))
+          ((string-match-p "\\`t3-thread://." target)
+           (t3-agent-timeline--button label target 'open-thread-link target))
+          (t (pcase (t3-agent-timeline--file-target target)
+               (`(,path . ,line)
+                (t3-agent-timeline--button label (if line (format "%s:%d" path line) path)
+                                           'visit path line)))))))
+
+(defun t3-agent-timeline--inline-link (start)
+  "Return (TEXT . END) for the Markdown link or image at START, or nil."
+  (save-excursion
+    (goto-char start)
+    (when (looking-at (concat "!?\\[\\([^][\n]*\\(?:\\[[^][\n]*\\][^][\n]*\\)*\\)\\]"
+                              "(\\(?:<\\([^>\n]+\\)>\\|\\([^ \t\n()<>]*"
+                              "\\(?:([^ \t\n()]*)[^ \t\n()<>]*\\)*\\)\\)"
+                              "\\(?:[ \t]+\"[^\"\n]*\"\\)?)"))
+      (let* ((end (match-end 0))
+             (label (match-string 1))
+             (target (or (match-string 2) (match-string 3)))
+             (text (substring-no-properties (t3-agent-timeline--inline label)))
+             (button (t3-agent-timeline--link-button (if (string-blank-p text) target text) target)))
+        (when button (cons button end))))))
+
+(defun t3-agent-timeline--inline (text)
+  "Return the line TEXT with its inline Markdown shown as faces and buttons."
+  (if (not (string-match-p "[][`*\\]" text)) text
+    (with-temp-buffer
+      (insert text)
+      (goto-char (point-min))
+      (let ((parts nil) (rest (point-min)) (unclosed nil))
+        (while (re-search-forward "\\\\[][*`_|#]\\|`+\\|\\*+\\|!?\\[" nil t)
+          (let* ((start (match-beginning 0))
+                 (end (match-end 0))
+                 (mark (match-string 0))
+                 (found (unless (member mark unclosed)
+                          (pcase (aref mark 0)
+                            (?\\ (cons (substring mark 1) end))
+                            (?` (t3-agent-timeline--inline-code start end))
+                            (?* (t3-agent-timeline--inline-emphasis start end))
+                            (_ (t3-agent-timeline--inline-link start))))))
+            (cond (found
+                   (push (buffer-substring rest start) parts)
+                   (push (car found) parts)
+                   (goto-char (setq rest (cdr found))))
+                  ;; What does not close here does not close further on.
+                  ((and (memq (aref mark 0) '(?` ?*))
+                        (not (member mark unclosed))
+                        (not (t3-agent-timeline--blank-char-p (char-after end)))
+                        (null (if (eq (aref mark 0) ?`)
+                                  (t3-agent-timeline--code-span-end (length mark))
+                                (t3-agent-timeline--emphasis-end (length mark)))))
+                   (push mark unclosed)))))
+        (push (buffer-substring rest (point-max)) parts)
+        (apply #'concat (nreverse parts))))))
+
+(defun t3-agent-timeline--table-cells (line)
+  "Return the texts of the cells in the table row LINE."
+  (let ((position 0) (start 0) (cells nil)
+        (line (string-trim line)))
+    (when (string-prefix-p "|" line) (setq line (substring line 1)))
+    (while (string-match "\\\\.\\||" line position)
+      (setq position (match-end 0))
+      (when (eq (aref line (match-beginning 0)) ?|)
+        (push (substring line start (match-beginning 0)) cells)
+        (setq start position)))
+    (unless (string-blank-p (substring line start))
+      (push (substring line start) cells))
+    (mapcar #'string-trim (nreverse cells))))
+
+(defun t3-agent-timeline--table-p (lines)
+  "Return non-nil when LINES start with the header and the rule of a table."
+  (let ((rule (cadr lines)))
+    (and rule
+         (string-search "|" (car lines))
+         (string-search "|" rule)
+         (string-match-p "\\`[-:| \t]+\\'" rule)
+         (let ((cells (t3-agent-timeline--table-cells rule)))
+           (and cells
+                (seq-every-p (lambda (cell) (string-match-p "\\`:?-+:?\\'" cell)) cells)
+                (= (length cells) (length (t3-agent-timeline--table-cells (car lines)))))))))
+
+(defun t3-agent-timeline--pad-cell (text width align)
+  "Return TEXT filled with spaces to WIDTH columns.
+ALIGN is `left', `right' or `center'."
+  (let* ((space (max 0 (- width (string-width text))))
+         (left (pcase align ('right space) ('center (/ space 2)) (_ 0))))
+    (concat (make-string left ?\s) text (make-string (- space left) ?\s))))
+
+(defun t3-agent-timeline--table (lines)
+  "Return the table LINES with columns that line up."
+  (let* ((rows (mapcar (lambda (line)
+                         (mapcar #'t3-agent-timeline--inline (t3-agent-timeline--table-cells line)))
+                       (cons (car lines) (cddr lines))))
+         (count (apply #'max (mapcar #'length rows)))
+         (aligns (mapcar (lambda (cell)
+                           (pcase (cons (string-prefix-p ":" cell) (string-suffix-p ":" cell))
+                             ('(t . t) 'center) ('(nil . t) 'right) (_ 'left)))
+                         (t3-agent-timeline--table-cells (cadr lines))))
+         (columns (number-sequence 0 (1- count)))
+         (widths (mapcar (lambda (n)
+                           (apply #'max 3 (mapcar (lambda (row) (string-width (or (nth n row) "")))
+                                                  rows)))
+                         columns))
+         (bar (propertize "|" 'face 't3-agent-dim))
+         (draw (lambda (row)
+                 (concat bar
+                         (mapconcat (lambda (n)
+                                      (concat " " (t3-agent-timeline--pad-cell
+                                                   (or (nth n row) "") (nth n widths)
+                                                   (nth n aligns))
+                                              " " bar))
+                                    columns "")))))
+    (string-join
+     (append (list (funcall draw (mapcar (lambda (cell)
+                                           (t3-agent-timeline--add-face cell 't3-agent-strong))
+                                         (car rows)))
+                   (propertize (concat "|" (mapconcat (lambda (width) (make-string (+ width 2) ?-))
+                                                      widths "+")
+                                       "|")
+                               'face 't3-agent-dim))
+             (mapcar draw (cdr rows)))
+     "\n")))
+
+(defun t3-agent-timeline--quote (lines depth)
+  "Return the quoted LINES, whose marks are gone, as a quotation at DEPTH."
+  (let ((bar (propertize "| " 'face 't3-agent-dim))
+        (face (if (= depth 1) 't3-agent-quote-1 't3-agent-quote-2)))
+    (mapconcat (lambda (line)
+                 (propertize (concat bar (t3-agent-timeline--add-face line face))
+                             'wrap-prefix bar))
+               (split-string (t3-agent-timeline--blocks lines depth) "\n")
+               "\n")))
+
+(defun t3-agent-timeline--take-fence (lines)
+  "Return (TEXT . REST) when LINES start with a fenced code block, or nil.
+Without a closing fence, the block goes on to the end."
+  (when (string-match "\\`\\([ \t]*\\)\\(```+\\|~~~+\\)\\([^`]*\\)\\'" (car lines))
+    (let* ((indent (length (match-string 1 (car lines))))
+           (fence (match-string 2 (car lines)))
+           (info (match-string 3 (car lines)))
+           (closing (format "\\`[ \t]*%s%c*[ \t]*\\'" (regexp-quote fence) (aref fence 0)))
+           (margin (format "\\`[ \t]\\{0,%d\\}" indent))
+           (rest (cdr lines))
+           (code nil))
+      (while (and rest (not (string-match-p closing (car rest))))
+        (push (replace-regexp-in-string margin "" (pop rest)) code))
+      (cons (t3-agent-timeline--code-block (nreverse code) info rest) (cdr rest)))))
+
+(defun t3-agent-timeline--blocks (lines &optional depth)
+  "Return the Markdown LINES as text with faces, buttons and code blocks.
+DEPTH is the number of quotations around them."
+  (let ((parts nil) (depth (or depth 0)))
+    (while lines
+      (let ((line (car lines)) (fence nil))
+        (cond
+         ((setq fence (t3-agent-timeline--take-fence lines))
+          (push (car fence) parts)
+          (setq lines (cdr fence)))
+         ((t3-agent-timeline--table-p lines)
+          (let ((table (cons line (seq-take-while (lambda (row) (string-search "|" row))
+                                                  (cdr lines)))))
+            (push (t3-agent-timeline--table table) parts)
+            (setq lines (nthcdr (length table) lines))))
+         ;; Marks beyond the fourth stay, so that no text nests without end.
+         ((and (< depth 4) (string-match-p "\\`[ \t]*>" line))
+          (let ((quoted (seq-take-while (lambda (row) (string-match-p "\\`[ \t]*>" row)) lines)))
+            (push (t3-agent-timeline--quote
+                   (mapcar (lambda (row) (replace-regexp-in-string "\\`[ \t]*> ?" "" row)) quoted)
+                   (1+ depth))
+                  parts)
+            (setq lines (nthcdr (length quoted) lines))))
+         ((string-match "\\`[ ]\\{0,3\\}\\(#+\\)[ \t]+\\([^ \t].*\\)\\'" line)
+          (let ((level (length (match-string 1 line)))
+                (title (replace-regexp-in-string "[ \t]+#+[ \t]*\\'" "" (match-string 2 line))))
+            (push (t3-agent-timeline--add-face
+                   (t3-agent-timeline--inline title)
+                   (pcase level (1 't3-agent-h1) (2 't3-agent-h2) (_ 't3-agent-h3)))
+                  parts)
+            (setq lines (cdr lines))))
+         (t (push (t3-agent-timeline--inline line) parts)
+            (setq lines (cdr lines))))))
+    (string-join (nreverse parts) "\n")))
+
+(defun t3-agent-timeline--format-text (text)
+  "Return the message TEXT with its Markdown shown and buttons for files."
+  (t3-agent-timeline--linkify (t3-agent-timeline--blocks (split-string text "\n"))))
+
+(defun t3-agent-timeline--relative-path (path directory)
+  "Return PATH relative to DIRECTORY when it is inside, or PATH itself."
+  (if (and directory (string-prefix-p (file-name-as-directory directory) path))
+      (substring path (length (file-name-as-directory directory)))
+    path))
 
 (defun t3-agent-timeline--short-path (timeline path)
   "Return PATH relative to the directory of TIMELINE when it is inside."
-  (let ((directory (t3-agent-timeline-directory timeline)))
-    (if (and directory (string-prefix-p (file-name-as-directory directory) path))
-        (substring path (length (file-name-as-directory directory)))
-      path)))
+  (t3-agent-timeline--relative-path path (t3-agent-timeline-directory timeline)))
 
 (defun t3-agent-timeline--path-button (timeline path &optional line)
   "Return a button that visits PATH at LINE, shown as TIMELINE shows files."
@@ -631,18 +1001,57 @@ The message and subagent lists hold some of these texts."
                                          'load-item (alist-get 'id item)))
             "\n")))
 
-(defun t3-agent-timeline--diff-text (item)
-  "Return the diff of the file change ITEM, or nil."
-  (let ((diff (or (alist-get 'diffStr item) (alist-get 'patch item)))
-        (path (t3-agent-timeline--change-path item)))
-    (cond ((and (stringp diff) (not (string-blank-p diff)))
-           (if (string-match-p "^--- " diff) diff
-             (format "--- a/%s\n+++ b/%s\n%s" path path diff)))
+(defun t3-agent-timeline--diff-string (item)
+  "Return what the server sent as the diff of the file change ITEM, or nil."
+  (let ((diff (or (alist-get 'diffStr item) (alist-get 'patch item))))
+    (and (stringp diff) (not (string-blank-p diff)) diff)))
+
+(defun t3-agent-timeline--diff-error-p (item)
+  "Return non-nil when the diff of ITEM is a message instead.
+The agent sends the reason there when a change could not be made."
+  (when-let* ((diff (t3-agent-timeline--diff-string item)))
+    (not (or (string-match-p "^\\(?:@@\\|--- \\|\\+\\+\\+ \\|diff --git \\)" diff)
+             ;; Lines that are all added, removed or context need only a header.
+             (seq-every-p (lambda (line) (string-match-p "\\`[-+ ]" line))
+                          (split-string diff "\n" t))))))
+
+(defun t3-agent-timeline--diff-name (name directory)
+  "Return the file NAME of a diff header without a slash at its start.
+A NAME in DIRECTORY becomes relative to it."
+  (pcase-let ((`(,mark . ,path) (if (string-match "\\`[ab]/" name)
+                                    (cons (match-string 0 name) (substring name 2))
+                                  (cons "" name))))
+    (if (or (equal name "/dev/null") (not (string-prefix-p "/" path))) name
+      (concat mark (string-trim-left
+                    (t3-agent-timeline--relative-path
+                     (replace-regexp-in-string "\\`/+" "/" path) directory)
+                    "/+")))))
+
+(defun t3-agent-timeline--diff-text (item &optional directory)
+  "Return the diff of the file change ITEM, or nil.
+File names in DIRECTORY become relative to it.  The value is a message
+when `t3-agent-timeline--diff-error-p' says so."
+  (let* ((diff (t3-agent-timeline--diff-string item))
+         (path (t3-agent-timeline--diff-name (t3-agent-timeline--change-path item) directory))
+         (names (format "--- a/%s\n+++ b/%s\n" path path)))
+    (cond ((and diff (t3-agent-timeline--diff-error-p item)) diff)
+          ((and diff (string-match-p "^\\(?:--- \\|diff --git \\)" diff))
+           (replace-regexp-in-string
+            "^--- \\([^\t\n]+\\)\\(.*\\)\n\\+\\+\\+ \\([^\t\n]+\\)"
+            (lambda (match)
+              (let ((old (match-string 1 match))
+                    (stamp (match-string 2 match))
+                    (new (match-string 3 match)))
+                (save-match-data
+                  (concat "--- " (t3-agent-timeline--diff-name old directory) stamp
+                          "\n+++ " (t3-agent-timeline--diff-name new directory)))))
+            diff t t))
+          (diff (concat names diff))
           ((or (alist-get 'oldStr item) (alist-get 'newStr item))
            (let ((old (split-string (or (alist-get 'oldStr item) "") "\n"))
                  (new (split-string (or (alist-get 'newStr item) "") "\n")))
-             (concat (format "--- a/%s\n+++ b/%s\n@@ -1,%d +1,%d @@\n"
-                             path path (length old) (length new))
+             (concat names
+                     (format "@@ -1,%d +1,%d @@\n" (length old) (length new))
                      (mapconcat (lambda (line) (concat "-" line "\n")) old "")
                      (mapconcat (lambda (line) (concat "+" line "\n")) new "")))))))
 
@@ -734,7 +1143,7 @@ The message and subagent lists hold some of these texts."
                             "\n")))
                 (alist-get 'results item) ""))
     ("web_search"
-     (t3-agent-timeline--format-text
+     (t3-agent-timeline--linkify
       (mapconcat (lambda (result)
                    (format "%s %s\n" (or (alist-get 'title result) "") (or (alist-get 'url result) "")))
                  (alist-get 'results item) "")))
@@ -815,12 +1224,18 @@ That is so after you opened its first item before the group formed."
 
 ;;; Messages and other single items
 
-(defun t3-agent-timeline--band (role note &optional face)
+(defun t3-agent-timeline--band (role note &optional time face)
   "Return the header band of a message by ROLE with NOTE after it.
-FACE is the face of ROLE."
+TIME goes to the right edge.  FACE is the face of ROLE."
   (t3-agent-timeline--add-face
    (concat (propertize role 'face (or face 't3-agent-role) 't3-agent-turn role)
            (unless (string-empty-p note) (concat "  " (propertize note 'face 't3-agent-dim)))
+           (unless (string-empty-p (or time ""))
+             ;; The first space keeps them apart when the window is narrow.
+             (concat " "
+                     (propertize " " 'display
+                                 `(space :align-to (- right ,(1+ (string-width time)))))
+                     (propertize time 'face 't3-agent-dim)))
            "\n")
    't3-agent-heading))
 
@@ -850,10 +1265,10 @@ FACE is the face of ROLE."
              ("agent" (if (equal (alist-get 'creationSource item) "mcp") "Agent (MCP)" "Agent"))
              ("system" "System")
              (_ "User"))
-           (t3-agent-timeline--join
-            (t3-agent--clock (or (alist-get 'startedAt item) (alist-get 'updatedAt item)))
-            (pcase (alist-get 'inputIntent item)
-              ((or "steer" "promoted_queued_to_steer") "steer"))))
+           (pcase (alist-get 'inputIntent item)
+             ((or "steer" "promoted_queued_to_steer") "steer")
+             (_ ""))
+           (t3-agent--clock (or (alist-get 'startedAt item) (alist-get 'updatedAt item))))
           (t3-agent-timeline--message-body timeline item)))
 
 (defun t3-agent-timeline--draw-assistant (timeline item)
@@ -863,8 +1278,8 @@ FACE is the face of ROLE."
              "Assistant"
              (t3-agent-timeline--join
               (t3-agent--get run 'modelSelection 'model)
-              (t3-agent--clock (or (alist-get 'startedAt item) (alist-get 'updatedAt item)))
-              (when (t3-agent-timeline--running-p item) "writing...")))
+              (when (t3-agent-timeline--running-p item) "writing..."))
+             (t3-agent--clock (or (alist-get 'startedAt item) (alist-get 'updatedAt item))))
             (t3-agent-timeline--message-body timeline item))))
 
 (defun t3-agent-timeline--draw-subagent (timeline item)
@@ -979,7 +1394,7 @@ FACE is the face of ROLE."
     ("user_message" (t3-agent-timeline--draw-user timeline item))
     ("assistant_message" (t3-agent-timeline--draw-assistant timeline item))
     ("proposed_plan"
-     (concat (t3-agent-timeline--band "Plan" (t3-agent--clock (alist-get 'startedAt item)))
+     (concat (t3-agent-timeline--band "Plan" "" (t3-agent--clock (alist-get 'startedAt item)))
              (t3-agent-timeline--format-text (or (alist-get 'markdown item) "")) "\n"))
     ((or "subagent" "delegated_task") (t3-agent-timeline--draw-subagent timeline item))
     ("user_input_request" (t3-agent-timeline--draw-question timeline item))
@@ -1026,7 +1441,7 @@ FACE is the face of ROLE."
          (message (equal (t3-agent-timeline-request-type timeline request) "message"))
          (number 0))
     (if (t3-agent-timeline-user-input-p request)
-        (concat (t3-agent-timeline--band "Input needed" "" 't3-agent-attention)
+        (concat (t3-agent-timeline--band "Input needed" "" nil 't3-agent-attention)
                 (mapconcat (lambda (question)
                              (t3-agent-timeline--question-text question (cl-incf number)))
                            (alist-get 'questions item) "")
@@ -1036,7 +1451,7 @@ FACE is the face of ROLE."
                                                           'dismiss id)))
                 "\n")
       (concat (t3-agent-timeline--band "Approval needed" (or (alist-get 'kind request) "")
-                                       't3-agent-attention)
+                                       nil 't3-agent-attention)
               (when-let* ((prompt (alist-get 'prompt item))) (concat (string-trim-right prompt) "\n"))
               (when-let* ((reason (alist-get 'reason item))) (concat "Reason: " reason "\n"))
               (if message
@@ -1347,19 +1762,59 @@ The text that was shown first stays where it is on the screen."
         (with-selected-window window
           (condition-case nil (recenter 2) (error nil)))))))
 
-(defun t3-agent-timeline-show-diff (path text directory)
-  "Show the diff TEXT of PATH in a buffer that visits files in DIRECTORY."
+;;; Diffs
+
+(defvar-local t3-agent-timeline--diff-path nil
+  "File whose change the diff buffer shows.")
+
+(defvar-local t3-agent-timeline--diff-failed nil
+  "Non-nil when the change in the diff buffer was not made.")
+
+(defun t3-agent-timeline--diff-header ()
+  "Return the header line of a diff."
+  (t3-agent--fit-header
+   (t3-agent--window-width)
+   (list (cons (propertize (or t3-agent-timeline--diff-path "") 'face 't3-agent-strong) 12)
+         (list (when t3-agent-timeline--diff-failed (propertize "Failed" 'face 't3-agent-failed))))
+   (list (t3-agent--key-hint "q" "close" ": "))))
+
+(defvar-keymap t3-agent-diff-mode-map
+  :doc "Keymap of the diff of a file change."
+  "q" #'quit-window)
+
+(define-derived-mode t3-agent-diff-mode diff-mode "T3-Diff"
+  "Major mode for the diff of a file change.
+
+\\{t3-agent-diff-mode-map}"
+  :interactive nil
+  ;; The server names the files, so do not open them to find their faces.
+  (setq-local diff-font-lock-syntax 'hunk-only)
+  (setq header-line-format '(:eval (t3-agent-timeline--diff-header))
+        buffer-read-only t
+        diff-mode-read-only t))
+
+(defun t3-agent-timeline-show-diff (path text directory &optional failed message)
+  "Show the diff TEXT of PATH in a buffer that visits files in DIRECTORY.
+FAILED means that the change was not made.  When MESSAGE is non-nil,
+TEXT is not a diff but tells why."
   (let ((buffer (get-buffer-create (format "*t3 diff: %s*" path))))
     (with-current-buffer buffer
-      (let ((inhibit-read-only t))
-        (erase-buffer)
-        (insert text)
-        (unless (bolp) (insert "\n"))
-        (goto-char (point-min)))
-      (diff-mode)
+      (t3-agent-diff-mode)
+      (setq t3-agent-timeline--diff-path path
+            t3-agent-timeline--diff-failed (or failed message))
       (when directory
         (setq default-directory (file-name-as-directory directory)))
-      (setq buffer-read-only t)
+      (when message
+        ;; A list in the message would look like removed lines.
+        (font-lock-mode -1)
+        (setq-local font-lock-fontify-region-function #'ignore)
+        (visual-line-mode 1))
+      (let ((inhibit-read-only t)
+            (buffer-undo-list t))
+        (erase-buffer)
+        (insert (if message (propertize text 'face 't3-agent-failed) text))
+        (unless (bolp) (insert "\n"))
+        (goto-char (point-min)))
       (set-buffer-modified-p nil))
     (pop-to-buffer buffer)))
 

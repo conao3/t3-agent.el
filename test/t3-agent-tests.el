@@ -680,6 +680,16 @@ error."
   "Return the thread id of the row at point."
   (string-remove-prefix "thread-" (cdr (tabulated-list-get-id))))
 
+(defun t3-agent-tests--title-cell ()
+  "Return the last column of the row at point."
+  (car (last (append (tabulated-list-get-entry) nil))))
+
+(defmacro t3-agent-tests--at-width (width &rest body)
+  "Run BODY as if every window were WIDTH columns wide."
+  (declare (indent 1))
+  `(cl-letf (((symbol-function 't3-agent--window-width) (lambda () ,width)))
+     ,@body))
+
 (defconst t3-agent-tests--all-rows
   '("input" "approval" "running" "waiting" "failed" "done" "ready" "settled")
   "Threads of the fixture that the list shows, latest change first.")
@@ -690,7 +700,7 @@ error."
     (goto-char (point-min))
     (cl-loop while (tabulated-list-get-id)
              for line = (buffer-substring-no-properties (pos-bol) (pos-eol))
-             for title = (substring-no-properties (aref (tabulated-list-get-entry) 5))
+             for title = (substring-no-properties (t3-agent-tests--title-cell))
              collect (list (substring line 0 1)
                            (and (string-match "\\`\\[\\([A-Za-z]+\\)[^]]*\\] [^ ]" title)
                                 (match-string 1 title)))
@@ -709,7 +719,7 @@ error."
   (t3-agent-tests--with-list dir
     (mapcar (lambda (id)
               (t3-agent-tests--goto id)
-              (let ((title (aref (tabulated-list-get-entry) 5)))
+              (let ((title (t3-agent-tests--title-cell)))
                 (get-text-property (if (string-match "\\`\\[[^]]*\\] " title) (match-end 0) 0)
                                    'face title)))
             '("done" "ready" "settled"))))
@@ -896,12 +906,12 @@ Return the number of followers and the directory that each connection got."
                      (t3-agent-tests--with-fake dir
                        (with-current-buffer (t3-agent-compose-open "local" "thread-approval"
                                                                    "Delete 50% of the logs")
-                         (t3-agent-compose--header))))
+                         (t3-agent-tests--at-width 120 (t3-agent-compose--header)))))
     (:string-match-p "Delete 50%% of the logs"
                      (t3-agent-tests--with-fake dir
                        (with-current-buffer (t3-agent-thread-open "local" "thread-approval"
                                                                   "Delete 50% of the logs")
-                         (t3-agent-thread--header))))))
+                         (t3-agent-tests--at-width 120 (t3-agent-thread--header)))))))
 
 (defun t3-agent-tests--project-filter (directory)
   "Toggle the project filter in a list opened from DIRECTORY."
@@ -996,7 +1006,7 @@ Return the number of followers and the directory that each connection got."
     (:eq (t3-agent-tests--subagent-request "completed" "user_input") 'input)))
 
 (defun t3-agent-tests--list-error ()
-  "Return the last line of the list when the server refuses the subscription."
+  "Return the lines of the list when the server refuses the subscription."
   (t3-agent-tests--with-fake dir
     (t3-agent-tests--write dir "fail-shell-follow-updates"
                            '((Type . "error") (Code . "target_error") (Message . "No server runs")))
@@ -1005,10 +1015,12 @@ Return the number of followers and the directory that each connection got."
       (t3-agent-tests--wait (lambda () (string-search "No server runs" (buffer-string))))
       (goto-char (point-min))
       (list (buffer-substring-no-properties (point) (pos-eol))
+            (progn (forward-line 1) (buffer-substring-no-properties (point) (pos-eol)))
             (get-text-property (point) 'face) mode-line-process))))
 
 (cort-deftest t3-agent/list-error
-  '((:equal (t3-agent-tests--list-error) '("local: No server runs" t3-agent-failed ":error"))))
+  '((:equal (t3-agent-tests--list-error) '("No threads yet.  (Press c to start a new thread.)" "local: No server runs"
+              t3-agent-failed ":0 (1 error)"))))
 
 (defun t3-agent-tests--version-warning (version)
   "Return how often a server of VERSION is mentioned when it connects twice."
@@ -1020,6 +1032,111 @@ Return the number of followers and the directory that each connection got."
 
 (cort-deftest t3-agent/server-version
   '((:equal (mapcar #'t3-agent-tests--version-warning '("0.1.17" "0.1.18" nil)) '(0 1 0))))
+
+
+(defun t3-agent-tests--columns (width &rest servers)
+  "Return the columns and title width of the list for WIDTH and SERVERS."
+  (let ((t3-agent-servers servers))
+    (with-temp-buffer
+      (setq t3-agent-list--width width
+            tabulated-list-format (t3-agent-list--format))
+      (append (mapcar (lambda (column) (list (car column) (nth 1 column))) tabulated-list-format)
+              (list (t3-agent-list--title-width))))))
+
+(cort-deftest t3-agent/list-columns
+  '((:equal (t3-agent-tests--columns 98 '(:name "a"))
+            '(("St" 2) ("Project" 14) ("Model" 18) ("Age" 5) ("Title" 0) 54))
+    (:equal (t3-agent-tests--columns 120 '(:name "a"))
+            '(("St" 2) ("Project" 16) ("Model" 20) ("Age" 5) ("Title" 0) 72))
+    (:equal (t3-agent-tests--columns 98 '(:name "a") '(:name "b"))
+            '(("St" 2) ("Host" 10) ("Project" 14) ("Model" 18) ("Age" 5) ("Title" 0) 43))))
+
+(defun t3-agent-tests--resize ()
+  "Draw the list for several widths and server counts.
+Return the widest line, a full title, and the columns and filters of the
+header after a second server came and went while the list was sorted by it."
+  (t3-agent-tests--with-list dir
+    (cl-flet ((columns () (length tabulated-list-format))
+              (suffixes () (seq-count (lambda (part) (equal part '(:eval (t3-agent-list--header-suffix))))
+                                      header-line-format)))
+      (list (t3-agent-tests--at-width 60
+              (t3-agent-list--draw)
+              (list (<= (cl-loop for line in (seq-take (split-string (buffer-string) "\n") 8)
+                                 maximize (string-width line))
+                        60)
+                    (progn (t3-agent-tests--goto "input")
+                           (let ((title (t3-agent-tests--title-cell)))
+                             (list (substring-no-properties title)
+                                   (get-text-property 0 'help-echo title))))))
+            (let ((t3-agent-servers '((:name "local") (:name "desk"))))
+              (t3-agent-list--draw)
+              (setq tabulated-list-sort-key '("Host" . nil))
+              (list (columns) (suffixes)))
+            (progn (t3-agent-list--draw)
+                   (list (columns) (suffixes) tabulated-list-sort-key))))))
+
+(cort-deftest t3-agent/list-resize
+  '((:equal (t3-agent-tests--resize)
+            '((t ("[Input] Align..." "[Input] Align OAuth session expiry #auth"))
+              (6 1) (5 1 ("Age"))))
+    ;; A wide character that does not fit is left out as a whole.
+    (:equal (with-temp-buffer
+              (setq t3-agent-list--width 60
+                    tabulated-list-format (t3-agent-list--format))
+              (let ((title (t3-agent-list--fit-title "日本語のとても長いタイトル")))
+                (list (substring-no-properties title) (get-text-property 0 'help-echo title))))
+            '("日本語のとて..." "日本語のとても長いタイトル"))))
+
+(defun t3-agent-tests--empty-list ()
+  "Return the last lines and the mode line of the list without a row.
+A second server fails all the while."
+  (t3-agent-tests--with-list dir
+    (let* ((t3-agent-servers '((:name "local") (:name "desk")))
+           (failed (t3-agent--shell-create :server '(:name "desk") :state 'failed
+                                           :error "Connection refused")))
+      (puthash "desk" failed t3-agent--shells)
+      (cl-flet ((look ()
+                  (t3-agent-list--draw)
+                  (append (mapcar #'substring-no-properties
+                                  (last (split-string (buffer-string) "\n" t) 2))
+                          (list mode-line-process))))
+        (list (nthcdr 1 (look))
+              (progn (setq t3-agent-list--filter "nothing has this") (look))
+              (progn (setq t3-agent-list--filter nil t3-agent-list--project "/no/project") (look))
+              (progn (setq t3-agent-list--project nil t3-agent-list--archived t)
+                     (clrhash (t3-agent--tables-archived
+                               (t3-agent--shell-tables (t3-agent-tests--shell))))
+                     (look))
+              (progn (setq t3-agent-list--archived nil)
+                     (clrhash (t3-agent--tables-threads
+                               (t3-agent--shell-tables (t3-agent-tests--shell))))
+                     (setf (t3-agent--shell-state (t3-agent-tests--shell)) 'connecting)
+                     (look)))))))
+
+(cort-deftest t3-agent/list-empty
+  '((:equal (t3-agent-tests--empty-list)
+            '(("desk: Connection refused" ":8 (1 error)")
+              ("No threads match filter.  (Press F to clear filter.)" "desk: Connection refused"
+               ":0 [filter] (1 error)")
+              ("No threads match filter.  (Press p to show all projects.)"
+               "desk: Connection refused" ":0 [filter] (1 error)")
+              ("No archived threads.  (Press A to return to active threads.)"
+               "desk: Connection refused" ":0 [archived] (1 error)")
+              ("Loading threads..." "desk: Connection refused" ":0 (1 error)")))))
+
+(defun t3-agent-tests--chosen-project ()
+  "Choose a project in a list that was opened outside of any project."
+  (t3-agent-tests--with-list dir
+    (setq t3-agent-list--origin nil)
+    (list (t3-agent-tests--answering '("beta")
+            (t3-agent-list-toggle-project)
+            (list (t3-agent-tests--rows) (t3-agent-list--filter-text) mode-line-process))
+          (progn (t3-agent-list-toggle-project)
+                 (equal (t3-agent-tests--rows) t3-agent-tests--all-rows)))))
+
+(cort-deftest t3-agent/list-choose-project
+  '((:equal (t3-agent-tests--chosen-project)
+            '((("approval" "failed" "ready") "project:beta" ":3 [filter]") t))))
 
 
 ;;; Timeline
@@ -1294,12 +1411,245 @@ Point is on the last character of the first text."
             '(("https://example.test/a/b.html")))
     (:equal (t3-agent-tests--buttons "/abs/x.py.") '(("/abs/x.py" visit "/abs/x.py" nil)))))
 
+(defun t3-agent-tests--markdown (text)
+  "Return the message TEXT as the timeline shows it, without properties."
+  (substring-no-properties (t3-agent-timeline--format-text text)))
+
+(defun t3-agent-tests--spans (text)
+  "Return the (TEXT . FACE) of the parts of the message TEXT that have a face."
+  (let ((shown (t3-agent-timeline--format-text text)) (position 0) (spans nil))
+    (while (< position (length shown))
+      (let ((next (next-single-property-change position 'face shown (length shown))))
+        (when-let* ((face (get-text-property position 'face shown)))
+          (push (cons (substring-no-properties shown position next) face) spans))
+        (setq position next)))
+    (nreverse spans)))
+
+(cort-deftest t3-agent/markdown-headings
+  '((:equal (t3-agent-tests--spans "# 見出し\n## Two ##\n### Three\n#### C#\n#tag")
+            '(("見出し" . t3-agent-h1) ("Two" . t3-agent-h2) ("Three" . t3-agent-h3)
+              ("C#" . t3-agent-h3)))
+    (:equal (t3-agent-tests--markdown "# A\n#tag\n #\n") "A\n#tag\n #\n")
+    (:equal (t3-agent-tests--spans "## The `x` **y**")
+            '(("The " . t3-agent-h2) ("x" t3-agent-code t3-agent-h2) (" " . t3-agent-h2)
+              ("y" t3-agent-strong t3-agent-h2)))))
+
+(cort-deftest t3-agent/markdown-inline
+  '((:equal (t3-agent-tests--spans "これは**太字**と*斜体*と`code`です。- **ファイル**: x")
+            '(("太字" . t3-agent-strong) ("斜体" . t3-agent-emphasis) ("code" . t3-agent-code)
+              ("ファイル" . t3-agent-strong)))
+    (:equal (t3-agent-tests--markdown "これは**太字**と*斜体*と`code`です。- **ファイル**: x")
+            "これは太字と斜体とcodeです。- ファイル: x")
+    ;; Emphasis nests.
+    (:equal (t3-agent-tests--spans "**a *b*** ***c*** **`d`**")
+            '(("a " . t3-agent-strong) ("b" t3-agent-emphasis t3-agent-strong)
+              ("c" t3-agent-emphasis t3-agent-strong) ("d" t3-agent-code t3-agent-strong)))
+    ;; Asterisks that mark nothing stay.
+    (:equal (seq-remove (lambda (text) (equal (t3-agent-tests--markdown text) text))
+                        '("* item" "2 * 3 * 4" "a*b*c" "**/*.el and **/*.rs" "src/**/x and test/**/y"
+                          "**open" "*open" "****" "`open" "f(*args, **kwargs)" "a[0](b)" "[x] done"
+                          "[label](javascript:alert)" "[label](file://host/x.el"))
+            nil)
+    ;; Code keeps its asterisks, and longer fences hold backticks.
+    (:equal (t3-agent-tests--markdown "`**a**` `` b`c `` **x `**` y**") "**a** b`c x ** y")
+    (:equal (t3-agent-tests--markdown "\\*a\\* \\[b\\]") "*a* [b]")))
+
+;; The time for a long line does not grow with the square of its length.
+(cort-deftest t3-agent/markdown-long-lines
+  '((:equal (seq-remove (lambda (mark)
+                          (let ((calls 0)
+                                (end (symbol-function 't3-agent-timeline--emphasis-end)))
+                            (cl-letf (((symbol-function 't3-agent-timeline--emphasis-end)
+                                       (lambda (width) (cl-incf calls) (funcall end width))))
+                              (t3-agent-timeline--inline (apply #'concat (make-list 500 mark))))
+                            (< calls 10)))
+                        '("*a " "**a *b " "a*b " "[*a]("))
+            nil)))
+
+(defun t3-agent-tests--links (text)
+  "Return the (LABEL HELP . ACTION) of the buttons in the message TEXT."
+  (with-temp-buffer
+    (insert (t3-agent-timeline--format-text text))
+    (let ((position (point-min)) (links nil))
+      (while (< position (point-max))
+        (if-let* ((button (button-at position)))
+            (progn
+              (push (cons (substring-no-properties (button-label button))
+                          (cons (button-get button 'help-echo)
+                                (button-get button 't3-agent-action)))
+                    links)
+              (setq position (button-end button)))
+          (cl-incf position)))
+      (nreverse links))))
+
+(cort-deftest t3-agent/markdown-links
+  '((:equal (t3-agent-tests--links "See [the docs](https://example.test/a_(b)?q=1), https://x.test/c.")
+            '(("the docs" "https://example.test/a_(b)?q=1") ("https://x.test/c" "Open this link")))
+    (:equal (t3-agent-tests--markdown "See [the docs](https://example.test/a_(b)?q=1).")
+            "See the docs.")
+    (:equal (t3-agent-tests--links (concat "[demo](file:///abs/demo.gif) [b.el](file:///abs/b.el#L10)"
+                                           "[`c`](file:///abs/c.el#L10-L20) [d](src/d.rs:7)"
+                                           " [e](file:///abs/%E6%97%A5%20x)"))
+            '(("demo" "/abs/demo.gif" visit "/abs/demo.gif" nil)
+              ("b.el" "/abs/b.el:10" visit "/abs/b.el" 10)
+              ("c" "/abs/c.el:10" visit "/abs/c.el" 10)
+              ("d" "src/d.rs:7" visit "src/d.rs" 7)
+              ("e" "/abs/日 x" visit "/abs/日 x" nil)))
+    (:equal (t3-agent-tests--links "[Audit](t3-thread://v2/env/thread:a%3Ab)")
+            '(("Audit" "t3-thread://v2/env/thread:a%3Ab"
+               open-thread-link "t3-thread://v2/env/thread:a%3Ab")))
+    ;; A URL opens in the browser.
+    (:equal (let ((opened nil))
+              (cl-letf (((symbol-function 'browse-url) (lambda (url &rest _) (push url opened))))
+                (with-temp-buffer
+                  (insert (t3-agent-timeline--format-text "[a](https://a.test/) https://b.test/x"))
+                  (push-button 1)
+                  (push-button (1- (point-max)))))
+              opened)
+            '("https://b.test/x" "https://a.test/"))))
+
+(defun t3-agent-tests--follow-link (text)
+  "Press the link in the message TEXT in a thread and return what happens."
+  (t3-agent-tests--with-thread dir
+    (let ((inhibit-read-only t) (opened nil))
+      (goto-char (point-max))
+      (let ((start (point)))
+        (insert (t3-agent-timeline--format-text text))
+        (cl-letf (((symbol-function 't3-agent-thread-open) (lambda (&rest arguments) arguments))
+                  ((symbol-function 'find-file-other-window) (lambda (file) (setq opened file))))
+          (condition-case err
+              (progn (goto-char start) (push-button)
+                     (or opened (t3-agent-thread--linked-id
+                                 (nth 1 (button-get (button-at start) 't3-agent-action)))))
+            (user-error (error-message-string err))))))))
+
+(cort-deftest t3-agent/markdown-link-targets
+  '((:equal (t3-agent-tests--follow-link "[x](t3-thread://v2/env/thread-ready)") "thread-ready")
+    (:equal (t3-agent-tests--follow-link "[x](t3-thread://v2/env/thread%2Dready)") "thread-ready")
+    (:equal (t3-agent-tests--follow-link "[x](t3-thread://v2/env/other)")
+            "The thread list of local does not have this thread")
+    ;; A link names no host to connect to, not even in escaped form.
+    (:string-match-p "\\`Refusing remote file syntax"
+                     (t3-agent-tests--follow-link "[x](file:///ssh:evil:/etc/passwd)"))
+    (:string-match-p "\\`Refusing remote file syntax"
+                     (t3-agent-tests--follow-link "[x](file:///ssh%3Aevil%3A/etc/passwd#L3)"))
+    (:string-match-p "\\`Refusing remote file syntax"
+                     (t3-agent-tests--follow-link "[x](file:////ssh%3Aevil%3A/etc/passwd)"))))
+
+(defun t3-agent-tests--code-faces (text)
+  "Return the text, header face and code faces of the code block TEXT.
+Also return the prefix of its last line."
+  (let* ((shown (t3-agent-timeline--format-text text))
+         (body (1+ (string-search "\n" shown)))
+         (faces nil))
+    (dotimes (n (- (length shown) body))
+      (cl-pushnew (get-text-property (+ body n) 'face shown) faces :test #'equal))
+    (list (substring-no-properties shown) (get-text-property 0 'face shown)
+          (nreverse faces) (get-text-property (1- (length shown)) 'line-prefix shown))))
+
+(cort-deftest t3-agent/markdown-code-blocks
+  '((:equal (t3-agent-tests--code-faces "```elisp\n(defun f ()\n  \"**x** `y`\")\n```")
+            '("elisp\n(defun f ()\n  \"**x** `y`\")" t3-agent-dim
+              (nil font-lock-keyword-face font-lock-function-name-face font-lock-doc-face) "  "))
+    ;; No mode, no language and an unfinished block all have the face of code.
+    (:equal (t3-agent-tests--code-faces "```no-such-language\n*a* src/b.el:3\n```")
+            '("no-such-language\n*a* src/b.el:3" t3-agent-dim (t3-agent-code) "  "))
+    (:equal (t3-agent-tests--code-faces "~~~\n```\n~~~")
+            '("----\n```" t3-agent-dim (t3-agent-code) "  "))
+    (:equal (t3-agent-tests--code-faces "```elisp\n(defun f ()")
+            '("elisp\n(defun f ()" t3-agent-dim (t3-agent-code) "  "))
+    (:equal (t3-agent-tests--markdown "- a\n  ```sh\n  ls\n    x\n  ```\n**b**\n```\n```")
+            "- a\nsh\nls\n  x\nb\n----")
+    (:equal (t3-agent-tests--links "```\nsrc/b.el:3 https://x.test [a](https://y.test)\n```") nil)
+    ;; A message cannot choose which function runs.
+    (:equal (mapcar #'t3-agent-timeline--code-mode '("elisp" "kill-emacs" "org" "")) 
+            '(emacs-lisp-mode nil nil nil))
+    ;; A mode that fails leaves the plain code.
+    (:equal (cl-letf (((symbol-function 'emacs-lisp-mode) (lambda () (error "Broken"))))
+              (nth 2 (t3-agent-tests--code-faces "```elisp\n(broken)\n```")))
+            '(t3-agent-code))))
+
+(cort-deftest t3-agent/markdown-tables
+  '((:equal (t3-agent-tests--markdown
+             "前\n| 列 A | B |\n|:--|--:|\n| 日本語 | `x` |\n| a \\| b | **12345** |\n\n後")
+            (concat "前\n"
+                    "| 列 A   |     B |\n"
+                    "|--------+-------|\n"
+                    "| 日本語 |     x |\n"
+                    "| a | b  | 12345 |\n"
+                    "\n後"))
+    (:equal (seq-uniq (mapcar #'string-width
+                              (split-string (t3-agent-tests--markdown
+                                             "|見出し|x|\n|-|-|\n|a|日本|\n|[l](https://a.test)|c|d|")
+                                            "\n")))
+            '(23))
+    (:equal (seq-take (t3-agent-tests--spans "|a|\n|-|\n|b|") 4)
+            '(("|" . t3-agent-dim) ("a" . t3-agent-strong) ("|" . t3-agent-dim)
+              ("|-----|" . t3-agent-dim)))
+    ;; A pipe alone makes no table.
+    (:equal (t3-agent-tests--markdown "a | b\n---\nc || d") "a | b\n---\nc || d")))
+
+(cort-deftest t3-agent/markdown-quotes
+  '((:equal (t3-agent-tests--spans "> 注意 **b**\n>> deep\n\nx")
+            '(("| " . t3-agent-dim) ("注意 " . t3-agent-quote-1)
+              ("b" t3-agent-strong t3-agent-quote-1) ("| " . t3-agent-dim)
+              ("| " t3-agent-dim t3-agent-quote-1) ("deep" t3-agent-quote-2 t3-agent-quote-1)))
+    (:equal (t3-agent-tests--markdown "> a\n>\n> ```\n> b\n> ```\nc")
+            "| a\n| \n| ----\n| b\nc")
+    (:equal (t3-agent-tests--markdown (concat (make-string 5000 ?>) " x"))
+            (concat "| | | | " (make-string 4996 ?>) " x"))))
+
+(defun t3-agent-tests--band-time (&rest fields)
+  "Return the band of a message with FIELDS and where its time goes."
+  (cl-letf (((symbol-function 't3-agent--clock) (lambda (time) (if time "06:15" ""))))
+    (let* ((timeline (t3-agent-tests--timeline
+                      '("runs" ((id . "r") (modelSelection . ((model . "opus")))))))
+           (text (t3-agent-timeline--draw-item
+                  timeline (apply #'t3-agent-tests--message "a" 1 "x" 'runId "r" fields)))
+           (band (substring text 0 (1+ (string-search "\n" text))))
+           (stretch (next-single-property-change 0 'display band)))
+      (list (substring-no-properties band)
+            (and stretch (get-text-property stretch 'display band))
+            (seq-every-p (lambda (n) (memq 't3-agent-heading
+                                           (ensure-list (get-text-property n 'face band))))
+                         (number-sequence 0 (1- (length band))))))))
+
+(cort-deftest t3-agent/timeline-band
+  '((:equal (mapcar (lambda (part) (and part t))
+                    (nthcdr 2 (t3-agent-tests--band-time 'startedAt "now")))
+            '(t))
+    (:equal (seq-take (t3-agent-tests--band-time 'startedAt "now" 'streaming t) 2)
+            '("Assistant  opus  writing...  06:15\n" (space :align-to (- right 6))))
+    (:equal (seq-take (t3-agent-tests--band-time) 2) '("Assistant  opus\n" nil))))
+
 (cort-deftest t3-agent/timeline-diff-text
   '((:equal (t3-agent-timeline--diff-text '((fileName . "a.el") (diffStr . "@@ -1 +1 @@\n-a\n+b\n")))
             "--- a/a.el\n+++ b/a.el\n@@ -1 +1 @@\n-a\n+b\n")
     (:equal (t3-agent-timeline--diff-text '((fileName . "a.el") (oldStr . "x") (newStr . "y")))
             "--- a/a.el\n+++ b/a.el\n@@ -1,1 +1,1 @@\n-x\n+y\n")
-    (:eq (t3-agent-timeline--diff-text '((fileName . "a.el"))) nil)))
+    (:eq (t3-agent-timeline--diff-text '((fileName . "a.el"))) nil)
+    ;; Names never start with a slash, and are relative inside of the project.
+    (:equal (mapcar (lambda (name)
+                      (car (split-string (t3-agent-timeline--diff-text
+                                          `((fileName . ,name) (diffStr . "@@ -1 +1 @@\n-a\n+b\n"))
+                                          "/work")
+                                         "\n")))
+                    '("/work/src/a.el" "/other/a.el" "a.el"))
+            '("--- a/src/a.el" "--- a/other/a.el" "--- a/a.el"))
+    (:equal (t3-agent-timeline--diff-text
+             '((fileName . "x") (diffStr . "--- a//work/x\n+++ b//work/x\n@@ -1 +1 @@\n--- a//work/x\n+b\n"))
+             "/work")
+            "--- a/x\n+++ b/x\n@@ -1 +1 @@\n--- a//work/x\n+b\n")
+    (:equal (t3-agent-timeline--diff-text
+             '((fileName . "x") (diffStr . "--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+b\n")) "/work")
+            "--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+b\n")
+    ;; A message in place of the diff gets no header.
+    (:equal (t3-agent-timeline--diff-text '((fileName . "x") (diffStr . "target not found")))
+            "target not found")
+    (:equal (mapcar (lambda (diff) (and (t3-agent-timeline--diff-error-p `((diffStr . ,diff))) t))
+                    '("target not found" "failed:\n- edit 1" "@@ -1 +1 @@\n-a\n+b" "+a\n-b\n"
+                      "diff --git a/x b/y\nrename to y" nil))
+            '(t t nil nil nil nil))))
 
 (defun t3-agent-tests--pending (&rest fields)
   "Tell whether a pending live request changed by FIELDS can be answered."
@@ -1383,8 +1733,8 @@ Point is on the last character of the first text."
   (t3-agent-tests--with-thread dir
     (list (buffer-name)
           (and (string-match-p
-                "\\` \\[local\\] Align OAuth session expiry | Approval | claude-opus-5-6 | c:compose"
-                (t3-agent-thread--header))
+                "\\` Align OAuth session expiry | Approval | claude-opus-5-6 | c:compose"
+                (t3-agent-tests--at-width 120 (t3-agent-thread--header)))
                t)
           (seq-find (lambda (line) (string-prefix-p "thread" line))
                     (t3-agent-tests--lines dir "calls"))
@@ -1397,7 +1747,7 @@ Point is on the last character of the first text."
               "thread follow-events --thread-id thread-input --omit-collections turnItems nodes"
               ("Fix the session expiry, please."
                "> Explored 1 file, edited 1 file, ran 1 command, thought 1 time"
-               "セッションの期限を直しました。See `src/session.rs:41` for the change."
+               "セッションの期限を直しました。See src/session.rs:41 for the change."
                "> Subagent: Investigate the parser (completed) [Open subagent thread]"
                "Ask the user about the scope."
                "Queued: Then update the changelog."
@@ -1409,6 +1759,53 @@ Point is on the last character of the first text."
                "Run `rm -rf target`"
                "Reason: Free disk space"
                "[Accept] [Accept for session] [Decline]  a: respond")))))
+
+(defun t3-agent-tests--fitted (width title &optional error servers)
+  "Return the width and the text of the header of a thread called TITLE.
+The window is WIDTH columns wide.  ERROR is why the thread stopped.
+SERVERS overrides `t3-agent-servers' when non-nil."
+  (t3-agent-tests--with-thread dir
+    (let ((t3-agent-servers (or servers t3-agent-servers)))
+      (t3-agent-tests--at-width width
+        (setq t3-agent-thread--title title)
+        (when error
+          (setq t3-agent-thread--state 'failed t3-agent-thread--error error))
+        (let ((header (substring-no-properties (t3-agent-thread--header))))
+          (list (<= (string-width (string-replace "%%" "%" header)) width) header))))))
+
+(cort-deftest t3-agent/thread-header-fits
+  '((:equal (t3-agent-tests--fitted 98 "とても長い日本語のタイトルと 100% English のタイトル")
+            (list t (concat " とても長い日本語のタ... | Approval | claude-opus-5-6"
+                            " | c:compose a:answer s:stop TAB:fold ?:help")))
+    (:equal (t3-agent-tests--fitted 98 "100% long long long title")
+            (list t (concat " 100%% long long long t... | Approval | claude-opus-5-6"
+                            " | c:compose a:answer s:stop TAB:fold ?:help")))
+    ;; A narrow window drops the hints that matter least.
+    (:equal (t3-agent-tests--fitted 70 "とても長い日本語のタイトル")
+            '(t " とても長い日本語... | Approval | claude-opus-5-6 | c:compose a:answer"))
+    ;; Multi-server setup prefixes the server name.
+    (:string-match-p "\\` \\[local\\] Title | "
+                     (cadr (t3-agent-tests--fitted 98 "Title" nil
+                                                   '((:name "local") (:name "build-box")))))
+    (:equal (car (t3-agent-tests--fitted 98 "Title" (make-string 300 ?e))) t)))
+
+(cort-deftest t3-agent/thread-hints
+  '((:equal (with-temp-buffer
+              (setq t3-agent-thread--timeline (t3-agent-tests--timeline))
+              (mapcar #'substring-no-properties (t3-agent-thread--hints)))
+            '("c:compose" "TAB:fold" "?:help"))
+    (:equal (get-text-property 0 'face (t3-agent--key-hint "c" "compose")) 'help-key-binding)))
+
+(cort-deftest t3-agent/buffer-names
+  '((:equal (t3-agent-thread--buffer-name "Short 50%") "*t3: Short 50%*")
+    (:equal (t3-agent-thread--buffer-name "とても長い日本語のタイトルを持つスレッドの名前")
+            "*t3: とても長い日本語のタイトルを持つ...*")
+    (:equal (t3-agent-tests--with-fake dir
+              (let ((title (make-string 60 ?a)))
+                (list (buffer-name (t3-agent-compose-open "local" "thread-ready" title))
+                      (buffer-name (t3-agent-compose-open "local" "thread-done" title)))))
+            (let ((title (concat (make-string 33 ?a) "...")))
+              (list (format "*t3 compose: %s*" title) (format "*t3 compose: %s*<2>" title))))))
 
 (defun t3-agent-tests--load-output ()
   "Open a command whose output was left out and return what then shows."
@@ -1456,13 +1853,39 @@ Return the message and whether the item can be loaded again."
     (search-forward "[View diff]")
     (backward-char)
     (push-button)
-    (with-current-buffer "*t3 diff: /home/dev/ghq/github.com/example/alpha/src/session.rs*"
+    (with-current-buffer "*t3 diff: src/session.rs*"
       (list major-mode buffer-read-only (and (string-search "+    7200" (buffer-string)) t)
-            default-directory))))
+            (buffer-substring-no-properties (point-min) (progn (goto-char (point-min))
+                                                               (forward-line 2)
+                                                               (point)))
+            default-directory (key-binding "q") diff-font-lock-syntax
+            (substring-no-properties (t3-agent-timeline--diff-header))))))
 
 (cort-deftest t3-agent/thread-diff
   '((:equal (t3-agent-tests--diff)
-            '(diff-mode t t "/home/dev/ghq/github.com/example/alpha/"))))
+            '(t3-agent-diff-mode t t "--- a/src/session.rs\n+++ b/src/session.rs\n"
+                                 "/home/dev/ghq/github.com/example/alpha/" quit-window hunk-only
+                                 " src/session.rs | q: close"))))
+
+(defun t3-agent-tests--failed-diff (diff)
+  "Show the DIFF of a change that failed and return the state of its buffer."
+  (t3-agent-tests--with-fake dir
+    (save-window-excursion
+      (let ((item `((fileName . "a.el") (status . "failed") (diffStr . ,diff))))
+        (with-current-buffer
+            (progn (t3-agent-timeline-show-diff "a.el" (t3-agent-timeline--diff-text item) nil t
+                                                (t3-agent-timeline--diff-error-p item))
+                   "*t3 diff: a.el*")
+          (font-lock-ensure)
+          (list (buffer-string) (and (equal (get-text-property 1 'face) 't3-agent-failed) t)
+                (substring-no-properties (t3-agent-timeline--diff-header))))))))
+
+(cort-deftest t3-agent/diff-of-failed-change
+  '((:equal (t3-agent-tests--failed-diff "fix these:\n- edit 1: no target")
+            '("fix these:\n- edit 1: no target\n" t " a.el | Failed | q: close"))
+    ;; A change that was not made still has a diff to look at.
+    (:equal (cdr (t3-agent-tests--failed-diff "@@ -1 +1 @@\n-a\n+b\n"))
+            '(nil " a.el | Failed | q: close"))))
 
 (defun t3-agent-tests--open-subagent ()
   "Open the thread of a subagent and return its id and name."
@@ -1712,11 +2135,26 @@ Call SETUP with the directory before.  Return the visits, their tokens, the t3 c
   '((:equal (t3-agent-tests--navigation)
             '((">" "Assistant" ">") "Assistant"
               ("User: Fix the session expiry, please."
-               "Assistant: セッションの期限を直しました。See `src/session.rs:41` for..."
+               "Assistant: セッションの期限を直しました。See src/session.rs:41 for t..."
                "Agent (MCP): Ask the user about the scope."
                "Input needed: 1. Scope: Which sessions should expire? (choose 2 or more)"
                "Approval needed: Run `rm -rf target`")))))
 
+
+(defun t3-agent-tests--imenu (&rest items)
+  "Return the imenu entries of a timeline of ITEMS."
+  (t3-agent-tests--with-timeline timeline
+      (t3-agent-tests--timeline (cons "visibleTurnItems" items))
+    (mapcar #'car (t3-agent-thread--imenu))))
+
+(cort-deftest t3-agent/thread-imenu-previews
+  '((:equal (t3-agent-tests--imenu
+             (t3-agent-tests--message "a" 1 "\n \n## 見出し\ntext")
+             (t3-agent-tests--message "b" 2 "" 'streaming t)
+             (t3-agent-tests--item "c" "command_execution" 'ordinal 3 'input "ls")
+             (t3-agent-tests--message "d" 4 "" 'streaming t)
+             (t3-agent-tests--message "e" 5 "Last"))
+            '("Assistant: 見出し" "Assistant: (work)" "Assistant: (empty)" "Assistant: Last"))))
 
 (defun t3-agent-tests--card-button ()
   "Press a button of an approval card and return the call."
@@ -1835,6 +2273,95 @@ CONFIG is JSON text, or nil when the server does not answer."
                       "{\"Result\":{\"settings\":{}}}" nil))
             '("approval-required" "full-access" "full-access"))))
 
+(defun t3-agent-tests--new-thread-header (width mode)
+  "Return the header for a new thread in a window of WIDTH columns.
+MODE is the runtime mode in the settings of the server."
+  (t3-agent-tests--with-fake dir
+    (write-region (format "{\"Result\":{\"settings\":{\"defaultRuntimeMode\":\"%s\"}}}" mode)
+                  nil (concat dir "server-config.json") nil 'silent)
+    (with-current-buffer (t3-agent-compose-new-buffer nil "/home/dev/ghq/github.com/example/alpha/")
+      (t3-agent-tests--wait (lambda () t3-agent-compose--project-id))
+      (t3-agent-tests--wait (lambda () (t3-agent--config-peek '(:name "local"))))
+      (t3-agent-tests--at-width width
+        (let ((header (substring-no-properties (t3-agent-compose--header))))
+          (list (<= (string-width header) width) header))))))
+
+(cort-deftest t3-agent/compose-header-new-thread
+  '((:equal (t3-agent-tests--new-thread-header 98 "full-access")
+            (list t (concat " alpha | claude-opus-5-6 | in project (full-access)"
+                            " | C-c C-c:send C-c C-k:cancel C-c C-m:model")))
+    (:equal (t3-agent-tests--new-thread-header 98 "approval-required")
+            (list t (concat " alpha | claude-opus-5-6 | in project (approval-required)"
+                            " | C-c C-c:send C-c C-k:cancel")))
+    (:equal (t3-agent-tests--new-thread-header 160 "approval-required")
+            (list t (concat " New thread | alpha | claude-opus-5-6 | in project (approval-required)"
+                            " | C-c C-c send C-c C-k cancel C-c C-m model C-c C-q mode")))))
+
+;; Without a project, the key that chooses one is in its place.
+(cort-deftest t3-agent/compose-header-without-project
+  '((:equal (t3-agent-tests--with-fake dir
+              (with-current-buffer (t3-agent-compose-new-buffer)
+                (t3-agent-tests--at-width 98
+                  (substring-no-properties (t3-agent-compose--header)))))
+            (concat " C-c C-o:project | default | in project (full-access)"
+                    " | C-c C-c:send C-c C-k:cancel C-c C-m:model"))))
+
+(defun t3-agent-tests--composer-states ()
+  "Return the states of a new thread in which a header of 98 columns overflows or hides send/cancel.
+Try every combination of servers, project, runtime mode and workspace."
+  (t3-agent-tests--with-fake dir
+    (with-current-buffer (t3-agent-compose-new-buffer nil "/home/dev/ghq/github.com/example/alpha/")
+      (t3-agent-tests--wait (lambda () t3-agent-compose--project-id))
+      (cl-loop
+       for servers in '(((:name "local")) ((:name "local") (:name "build-box")))
+       append
+       (cl-loop
+        for project in '(nil "project-alpha")
+        append
+        (cl-loop
+         for mode in '("full-access" "approval-required")
+         append
+         (cl-loop
+          for workspace in '(root worktree)
+          for header = (let ((t3-agent-servers servers))
+                         (setq t3-agent-compose--project-id project
+                               t3-agent-compose--workspace workspace)
+                         (puthash "local" `((settings . ((defaultRuntimeMode . ,mode))))
+                                  t3-agent--configs)
+                         (t3-agent-tests--at-width 98
+                           (substring-no-properties (t3-agent-compose--header))))
+          unless (and (<= (string-width header) 98)
+                      (string-search " | C-c C-c:send C-c C-k:cancel" header)
+                      (not (string-match-p "\\(?:\\`\\|[^c] \\)C-[kmq]:" header))
+                      (string-search (format "(%s)" mode) header)
+                      (or project (string-search "C-c C-o:project" header)))
+          collect (list servers project mode workspace header))))))))
+
+(cort-deftest t3-agent/compose-header-keeps-hints
+  '((:equal (t3-agent-tests--composer-states) nil)
+    (:equal (with-temp-buffer
+              (setq t3-agent-compose--server "build-box")
+              (mapcar (lambda (servers)
+                        (let ((t3-agent-servers servers)) (t3-agent-compose--mode-line)))
+                      '(((:name "build-box")) ((:name "local") (:name "build-box")))))
+            '("" ":build-box"))))
+
+(defun t3-agent-tests--compose-header (width)
+  "Return the header for a message to a thread with a long title at WIDTH."
+  (t3-agent-tests--with-fake dir
+    (with-current-buffer (t3-agent-compose-open "local" "thread-ready"
+                                                "とても長い日本語のタイトルと 100% English のタイトル")
+      (setq t3-agent-compose--selection '((model . "claude-opus-5-6")))
+      (t3-agent-tests--at-width width
+        (let ((header (substring-no-properties (t3-agent-compose--header))))
+          (list (<= (string-width (string-replace "%%" "%" header)) width) header))))))
+
+(cort-deftest t3-agent/compose-header-fits
+  '((:equal (t3-agent-tests--compose-header 98)
+            (list t (concat " とても長い日本語のタイト... | claude-opus-5-6 | auto"
+                            " | C-c C-c:send C-c C-k:cancel C-c C-m:model")))
+    (:equal (car (t3-agent-tests--compose-header 60)) t)))
+
 (cort-deftest t3-agent/compose-title
   '((:equal (t3-agent-compose--thread-title "\n\n") "New thread")
     (:eq (length (t3-agent-compose--thread-title (make-string 200 ?a))) 80)
@@ -1952,8 +2479,9 @@ and how many different command ids were used."
       (list t3-agent-compose--project-id
             (t3-agent--encode-json (t3-agent--wire-selection t3-agent-compose--selection))
             t3-agent-compose--workspace
-            (and (string-match-p "New thread | local | beta | gpt-6\\.3-astra low no fastMode | in worktree"
-                                 (t3-agent-compose--header))
+            (and (string-match-p
+                  "New thread | beta | gpt-6\\.3-astra low no fastMode | in worktree (full-access)"
+                  (t3-agent-tests--at-width 160 (t3-agent-compose--header)))
                  t)
             (mapcar #'car (t3-agent--model-choices (t3-agent--config-peek '(:name "local"))))))))
 

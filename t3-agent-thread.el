@@ -34,6 +34,7 @@
 (require 'subr-x)
 (require 't3-agent-core)
 (require 't3-agent-timeline)
+(require 'url-util)
 
 (declare-function t3-agent-compose-open "t3-agent-compose")
 (declare-function t3-agent-compose-deliver "t3-agent-compose")
@@ -244,7 +245,7 @@ opened the thread."
 
 (defun t3-agent-thread--buffer-name (title)
   "Return the name of the buffer of a thread called TITLE."
-  (format "*t3: %s*" (t3-agent--one-line title 80)))
+  (format "*t3: %s*" (t3-agent--buffer-title title)))
 
 (defun t3-agent-thread--shell-changed ()
   "Show what a change of the thread lists means for this thread."
@@ -276,24 +277,44 @@ opened the thread."
           ((and row (eq (t3-agent--thread-status row) 'waiting)) '("Waiting" . t3-agent-dim))
           (t '("Idle" . t3-agent-dim)))))
 
+(defun t3-agent-thread--hints ()
+  "Return the key hints that make sense now, the most useful one first."
+  (let ((timeline t3-agent-thread--timeline))
+    (delq nil
+          (list (t3-agent--key-hint "c" "compose")
+                (when (t3-agent-timeline-pending-requests timeline)
+                  (t3-agent--key-hint "a" "answer"))
+                (when (t3-agent-timeline-active-run timeline)
+                  (t3-agent--key-hint "s" "stop"))
+                (t3-agent--key-hint "TAB" "fold")
+                (t3-agent--key-hint "?" "help")))))
+
 (defun t3-agent-thread--header ()
-  "Return the header line of the thread."
-  (let* ((status (t3-agent-thread--status))
+  "Return the header line of the thread, which fits into its window."
+  (let* ((width (t3-agent--window-width))
+         (status (t3-agent-thread--status))
          (thread (or (t3-agent-timeline-thread t3-agent-thread--timeline) (t3-agent-thread--row)))
-         (parts (list (concat (propertize (format "[%s]" t3-agent-thread--server)
-                                          'face 't3-agent-server)
-                              " " (propertize (or t3-agent-thread--title "") 'face 't3-agent-strong))
-                      (pcase t3-agent-thread--state
-                        ('connecting (propertize "Connecting..." 'face 't3-agent-dim))
-                        ((or 'failed 'retrying)
-                         (propertize (or t3-agent-thread--error "Not connected")
-                                     'face 't3-agent-failed))
-                        (_ (propertize (car status) 'face (cdr status))))
-                      (when-let* ((selection (alist-get 'modelSelection thread)))
-                        (t3-agent--selection-label selection))
-                      (propertize "c:compose a:answer s:stop TAB:fold g:reconnect"
-                                  'face 't3-agent-dim))))
-    (concat " " (t3-agent--escape-percent (string-join (delq nil parts) " | ")))))
+         (selection (alist-get 'modelSelection thread))
+         (server (and (cdr (t3-agent--servers))
+                      (propertize (format "[%s]" t3-agent-thread--server) 'face 't3-agent-server)))
+         (title (t3-agent--one-line t3-agent-thread--title width))
+         (hints (t3-agent-thread--hints))
+         (prefix (if server (concat server " ") ""))
+         (prefix-width (string-width prefix)))
+    (t3-agent--fit-header
+     width
+     ;; The title gives way first, so the faces of the server and the title stay apart.
+     (list (cons (concat prefix (propertize title 'face 't3-agent-strong)) (+ prefix-width 20))
+           (pcase t3-agent-thread--state
+             ('connecting (list (propertize "Connecting..." 'face 't3-agent-dim)))
+             ((or 'failed 'retrying)
+              (cons (propertize (t3-agent--one-line (or t3-agent-thread--error "Not connected"))
+                                'face 't3-agent-failed)
+                    16))
+             (_ (list (propertize (car status) 'face (cdr status)))))
+           (cons (if selection (t3-agent--selection-label selection) "") 14))
+     (cl-loop for count from (length hints) downto 1
+              collect (string-join (seq-take hints count) " ")))))
 
 (defun t3-agent-thread--update-header ()
   "Draw the header line again, and run the clock while a run is active."
@@ -333,9 +354,25 @@ opened the thread."
     (`(diff ,id) (t3-agent-thread--show-diff id))
     (`(visit ,path ,line) (t3-agent-thread--visit-file path line))
     (`(open-thread ,id) (t3-agent-thread-open t3-agent-thread--server id))
+    (`(open-thread-link ,link) (t3-agent-thread--open-link link))
     (`(respond ,id) (t3-agent-thread--respond (t3-agent-thread--request id)))
     (`(decide ,id ,decision) (t3-agent-thread--decide (t3-agent-thread--request id) decision))
     (`(dismiss ,id) (t3-agent-thread--dismiss (t3-agent-thread--request id)))))
+
+(defun t3-agent-thread--linked-id (link)
+  "Return the id of the thread that LINK names on this server, or nil.
+LINK is a t3-thread URL, which ends with the id of the thread."
+  (when (string-match "\\`t3-thread://v[0-9]+/[^/]+/\\([^?#]+\\)" link)
+    (let ((id (match-string 1 link)))
+      (seq-find (lambda (id) (t3-agent--shell-thread t3-agent-thread--server id))
+                (list id (decode-coding-string (url-unhex-string id) 'utf-8))))))
+
+(defun t3-agent-thread--open-link (link)
+  "Open the thread that the t3-thread URL LINK names."
+  (t3-agent-thread-open t3-agent-thread--server
+                        (or (t3-agent-thread--linked-id link)
+                            (user-error "The thread list of %s does not have this thread"
+                                        t3-agent-thread--server))))
 
 (defun t3-agent-thread--load-item (id &optional done)
   "Read the full item ID from the server and show it.
@@ -380,12 +417,16 @@ Nothing is marked as left out any more, so that it is not read again."
 (defun t3-agent-thread--show-diff (id)
   "Show the diff of the file change ID, reading it from the server if needed."
   (let* ((item (t3-agent-timeline-item t3-agent-thread--timeline id))
-         (path (t3-agent-timeline--change-path item))
-         (directory (when-let* ((directory (t3-agent-thread--directory)))
+         (root (t3-agent-thread--directory))
+         (path (t3-agent-timeline--relative-path (t3-agent-timeline--change-path item) root))
+         (directory (when-let* ((directory root))
                       (t3-agent--resolve-path (t3-agent-thread--server) directory)))
          (show (lambda (item)
-                 (if-let* ((text (t3-agent-timeline--diff-text item)))
-                     (t3-agent-timeline-show-diff path text directory)
+                 (if-let* ((text (t3-agent-timeline--diff-text item root)))
+                     (t3-agent-timeline-show-diff
+                      path text directory
+                      (member (alist-get 'status item) '("failed" "error"))
+                      (t3-agent-timeline--diff-error-p item))
                    (message "The server has no diff of %s" path)))))
     (if (t3-agent-timeline--diff-text item)
         (funcall show item)
@@ -706,18 +747,28 @@ reference to the file of another buffer."
         (`(visit ,path ,line) (insert path (if line (format ":%d" line) "") " "))
         (_ (call-interactively #'t3-agent-compose-insert-context))))))
 
+(defun t3-agent-thread--imenu-text (position)
+  "Return the first line of text in the message whose band is at POSITION."
+  (let* ((blocks (seq-drop-while (lambda (block) (<= (t3-agent-timeline--block-end block) position))
+                                 t3-agent-timeline--drawn))
+         (end (if blocks (t3-agent-timeline--block-end (car blocks)) (point-max)))
+         (text (save-excursion
+                 (goto-char position)
+                 (forward-line 1)
+                 (t3-agent--one-line
+                  (buffer-substring-no-properties (min (point) end) end) 60)))
+         (next (and (cadr blocks) (marker-position (t3-agent-timeline--block-beg (cadr blocks))))))
+    (cond ((not (string-empty-p text)) text)
+          ;; Work, unlike a message, follows without a band of its own.
+          ((and next (not (get-text-property next 't3-agent-turn))) "(work)")
+          (t "(empty)"))))
+
 (defun t3-agent-thread--imenu ()
   "Return an imenu index of the messages in the thread."
   (let ((position (point-min)) (entries nil))
     (while position
       (when-let* ((role (get-text-property position 't3-agent-turn)))
-        (push (cons (format "%s: %s" role
-                            (save-excursion
-                              (goto-char position)
-                              (forward-line 1)
-                              (t3-agent--one-line
-                               (buffer-substring-no-properties (point) (pos-eol)) 60)))
-                    position)
+        (push (cons (format "%s: %s" role (t3-agent-thread--imenu-text position)) position)
               entries))
       (setq position (next-single-property-change position 't3-agent-turn)))
     (nreverse entries)))

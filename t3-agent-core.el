@@ -32,6 +32,8 @@
 (require 'hl-line)
 (require 'iso8601)
 (require 'json)
+(require 'message)
+(require 'outline)
 (require 'seq)
 (require 'subr-x)
 (require 'vow)
@@ -132,6 +134,24 @@ exists already.  It never issues one."
 
 (defface t3-agent-strong '((t :inherit bold))
   "Face for headings inside messages.")
+
+(defface t3-agent-emphasis '((t :inherit italic))
+  "Face for emphasized text inside messages.")
+
+(defface t3-agent-h1 '((t :inherit outline-1))
+  "Face for headings of level 1 inside messages.")
+
+(defface t3-agent-h2 '((t :inherit outline-2))
+  "Face for headings of level 2 inside messages.")
+
+(defface t3-agent-h3 '((t :inherit outline-3))
+  "Face for the deeper headings inside messages.")
+
+(defface t3-agent-quote-1 '((t :inherit message-cited-text-1))
+  "Face for quotations inside messages.")
+
+(defface t3-agent-quote-2 '((t :inherit message-cited-text-2))
+  "Face for quotations inside quotations.")
 
 (defface t3-agent-code '((t :inherit font-lock-constant-face))
   "Face for code inside messages.")
@@ -240,6 +260,68 @@ empty array is [] and false is `:false'."
                             (split-string (or string "") "\n"))
                   "")))
     (truncate-string-to-width (string-trim line) (or width 100) nil nil "...")))
+
+
+;;; Header lines and buffer names
+
+(defun t3-agent--buffer-title (title)
+  "Return TITLE cut to a length that leaves room in the mode line."
+  (t3-agent--one-line title 36))
+
+(defun t3-agent--key-hint (key label &optional separator)
+  "Return text that says that KEY does LABEL.
+SEPARATOR stands between them and is a colon by default."
+  (concat (substitute-command-keys (format "\\`%s'" key))
+          (propertize (concat (or separator ":") label) 'face 't3-agent-dim)))
+
+(defun t3-agent--window-width ()
+  "Return the width of the narrowest window that shows the current buffer.
+Without such a window, it is the width of the selected window, where the
+buffer is likely to appear."
+  (let ((windows (get-buffer-window-list nil nil t)))
+    (cond ((memq (selected-window) windows) (window-width))
+          (windows (apply #'min (mapcar #'window-width windows)))
+          (t (window-width)))))
+
+(defun t3-agent--cut (text width)
+  "Return TEXT cut to WIDTH columns, with an ellipsis that has its face."
+  (if (<= (string-width text) width) text
+    (truncate-string-to-width text (max width 0) nil nil
+                              (propertize (substring "..." 0 (min 3 (max width 0)))
+                                          'face (get-text-property 0 'face text)))))
+
+(defun t3-agent--fit-header (width fields hints &optional roomy)
+  "Return a header line of at most WIDTH columns with FIELDS and a hint.
+FIELDS is a list of (TEXT . MINIMUM).  A MINIMUM of nil means that TEXT
+is never cut, and 0 that it may go away.  Fields are cut in their order,
+each down to its minimum before the next one.
+
+HINTS is a list of hints that ends with the shortest one.  The first one
+for which the fields can make room is used.  ROOMY is a longer hint for
+when nothing has to be cut."
+  (let* ((fields (seq-remove (lambda (field) (string-empty-p (or (car field) ""))) fields))
+         (size (lambda (fields hint)
+                 (apply #'+ 1 (string-width hint)
+                        (mapcar (lambda (field) (+ 3 (string-width (car field)))) fields))))
+         (smallest (seq-keep (pcase-lambda (`(,text . ,minimum))
+                               (cond ((null minimum) (list text))
+                                     ((> minimum 0) (list (t3-agent--cut text minimum)))))
+                             fields))
+         (hint (cond ((and roomy (<= (funcall size fields roomy) width)) roomy)
+                     ((seq-find (lambda (hint) (<= (funcall size smallest hint) width)) hints))
+                     ((car (last hints)))))
+         (excess (- (funcall size fields hint) width))
+         (parts (seq-keep (pcase-lambda (`(,text . ,minimum))
+                            (let* ((full (string-width text))
+                                   (cut (cond ((or (<= excess 0) (null minimum)) text)
+                                              ((zerop minimum) nil)
+                                              (t (t3-agent--cut
+                                                  text (max (- full excess) (min full minimum)))))))
+                              (setq excess (- excess (if cut (- full (string-width cut)) (+ full 3))))
+                              cut))
+                          fields)))
+    ;; A % is one column wide on the screen, so it is doubled last.
+    (concat " " (t3-agent--escape-percent (string-join (append parts (list hint)) " | ")))))
 
 
 ;;; Servers
