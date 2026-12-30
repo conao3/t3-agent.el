@@ -103,14 +103,14 @@ The default configuration finds the T3 Code server that runs on this machine. To
 | =@=  | =[Done]=                           | Has a result that you have not read           |
 | =x=  | =[Failed]=, =[Limited]=            | Failed, or reached a usage limit              |
 
-Settled threads appear dimmed. These keys act on the list or the row at point:
+Settled threads appear dimmed. The =Host= column appears when you configure 2 or more servers, and the tooltip of a title that does not fit shows all of it. =p= picks the project that you opened the list from, or asks for one. These keys act on the list or the row at point:
 
 | Key         | Action                                                    |
 |-------------+-----------------------------------------------------------|
 | =RET= / =o= | Open the thread / open it in another window               |
 | =N=         | Move to the next thread that needs you                    |
 | =F=         | Filter by title, project, model, tag, or ID               |
-| =p= / =H=   | Show only the current project / cycle through the servers |
+| =p= / =H=   | Show only 1 project or all / cycle through the servers    |
 | =S= / =A=   | Show or hide settled threads / switch to archived threads |
 | =s= / =D=   | Settle or unsettle / archive or restore                   |
 | =r=         | Toggle read and unread                                    |
@@ -119,7 +119,7 @@ Settled threads appear dimmed. These keys act on the list or the row at point:
 
 ** Thread timeline
 
-The thread buffer streams messages as the agent writes them. Work between messages folds into 1 summary line, file names and diffs are buttons, and pending requests stay at the bottom.
+The thread buffer streams messages as the agent writes them. Work between messages folds into 1 summary line, file names and diffs are buttons, and pending requests stay at the bottom. Messages show their Markdown: headings, emphasis, links, quotations, aligned tables, and code blocks with the colors of the major mode for their language.
 
 #+html: <p align="center"><img src="images/thread.png" alt="Thread buffer showing a user message, folded work, an assistant message with file links, a diff button, and an approval card" width="820"></p>
 
@@ -139,7 +139,7 @@ Point and the scroll position stay in place while text arrives. A window whose p
 
 ** Composer and editor context
 
-=c= in a thread opens a composer for a follow-up message, and =M-x t3-agent-new-thread= opens one for a new thread in the current project. The header line shows the server, model, options, and delivery mode.
+=c= in a thread opens a composer for a follow-up message, and =M-x t3-agent-new-thread= opens one for a new thread in the current project. The header line shows the model, its options, and the delivery mode, or the project and runtime mode of a new thread. It names the server when you configure 2 or more.
 
 =M-x t3-agent-insert-context= adds a reference such as =src/auth/session.rs:42-58= to the composer you used last, taken from the region or the current line. With a prefix argument, it adds the text as well. =M-x t3-agent-send-region= adds the reference and the text, then moves to the composer.
 
