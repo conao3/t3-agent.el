@@ -11,9 +11,9 @@ Following [[https://github.com/pingdotgg/t3code][T3 Code]] agent runs means leav
 nix run github:conao3/t3-agent.el
 #+end_src
 
-#+html: <p align="center"><img src="images/thread-list.png" alt="Thread list buffer showing running, approval, done, waiting, and settled threads on 2 servers" width="820"></p>
+#+html: <p align="center"><img src="images/demo.gif" alt="Screencast jumping to an approval thread, unfolding agent work, approving cargo test, and sending a follow-up with src/auth/session.rs:42-58" width="820"></p>
 
-Screenshots show placeholder =example.com= data in the =modus-operandi= theme.
+The screencast and screenshots show placeholder =example.com= data in the =modus-operandi= theme.
 
 * Before and after
 
@@ -91,6 +91,8 @@ The default configuration finds the T3 Code server that runs on this machine. To
 ** Thread list
 
 =M-x t3-agent= opens the threads of all configured servers, newest first, with each status badge shown before the thread title. =M-x t3-agent-project-threads= opens only the threads of the current project.
+
+#+html: <p align="center"><img src="images/thread-list.png" alt="Thread list buffer showing running, approval, done, waiting, and settled threads on 2 servers" width="820"></p>
 
 | Mark | Badge                              | Meaning                                       |
 |------+------------------------------------+-----------------------------------------------|
