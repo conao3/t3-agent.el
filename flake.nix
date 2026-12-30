@@ -66,7 +66,7 @@
           };
           pkg = emacs.pkgs.trivialBuild {
             pname = "t3-agent";
-            version = "0.0.1";
+            version = "0.1.0";
             src = elispSrc ./.;
             packageRequires = [ vow ];
           };
