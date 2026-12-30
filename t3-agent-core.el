@@ -29,6 +29,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'hl-line)
 (require 'iso8601)
 (require 'json)
 (require 'seq)
@@ -120,7 +121,7 @@ exists already.  It never issues one."
 (defface t3-agent-done '((t :inherit success))
   "Face for finished work.")
 
-(defface t3-agent-heading '((t :inherit header-line))
+(defface t3-agent-heading '((t :inherit (header-line hl-line)))
   "Face for the header band of a message.")
 
 (defface t3-agent-role '((t :inherit (bold font-lock-function-name-face)))
