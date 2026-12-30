@@ -1,0 +1,9 @@
+;; Keg
+
+(source gnu melpa)
+
+(package
+ (t3-agent
+  (recipe . (t3-agent :fetcher github :repo "conao3/t3-agent.el"))))
+
+(dev-dependency cort)

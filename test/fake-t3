@@ -1,0 +1,34 @@
+#!/bin/sh
+# A stand-in for t3, and for the ssh that runs t3 on another host.  It records
+# its arguments in `t3-calls', the options of ssh in `ssh-options', and issues
+# the tokens token-1, token-2 and so on.
+dir="${T3_AGENT_FAKE_DIR:?}"
+host=""
+if [ "$1" != "auth" ]; then
+  # As ssh does, join the words and let a shell split them again.
+  options=""
+  while [ "$1" != "--" ]; do
+    [ "$1" = "-o" ] || exit 255
+    options="$options$1 $2 "
+    shift 2
+  done
+  shift
+  printf '%s\n' "$options--" >> "$dir/ssh-options"
+  host="$1"
+  shift
+  eval "set -- $*"
+  [ "$1" = "t3" ] || exit 127
+  shift
+fi
+printf '%s\n' "${host:+$host: }$*" >> "$dir/t3-calls"
+case "$1 $2 $3" in
+  "auth session list") cat "$dir/sessions.json" 2>/dev/null || echo "[]" ;;
+  "auth session issue")
+    count=$(($(cat "$dir/token-count" 2>/dev/null || echo 0) + 1))
+    echo "$count" > "$dir/token-count"
+    echo "token-$count" ;;
+  "auth session revoke") echo "Revoked" ;;
+  *)
+    echo "t3: unexpected arguments: $*" >&2
+    exit 1 ;;
+esac

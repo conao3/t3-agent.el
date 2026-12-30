@@ -1,0 +1,73 @@
+#!/bin/sh
+# A stand-in for t3wire.  It serves the files of T3_AGENT_FAKE_DIR and records
+# its arguments in `calls', its standard input in `stdin-*' (one line per call),
+# the tokens it gets in `tokens', and T3_SERVER_URL and T3_TOKEN in `environment'.
+dir="${T3_AGENT_FAKE_DIR:?}"
+name="$1-$2"
+type="" token="" thread="" stdin="" after=""
+printf '%s\n' "$*" >> "$dir/calls"
+if [ -n "${T3_SERVER_URL+set}${T3_TOKEN+set}" ]; then
+  printf '%s\n' "$name $T3_SERVER_URL $T3_TOKEN" >> "$dir/environment"
+fi
+if [ "$1" = "--version" ]; then
+  cat "$dir/version" 2>/dev/null || echo "t3wire 0.2.0"
+  exit 0
+fi
+for argument in "$@"; do
+  case "$previous" in
+    --command-type) type="$argument" ;;
+    --token) token="${argument#file://}" ;;
+    --thread-id) thread="$argument" ;;
+    --after-sequence) after="$argument" ;;
+  esac
+  if [ "$argument" = "file:///dev/stdin" ]; then stdin=1; fi
+  previous="$argument"
+done
+[ -z "$type" ] || name="$type"
+if [ -n "$stdin" ]; then
+  cat >> "$dir/stdin-$name"
+  echo >> "$dir/stdin-$name"
+fi
+fail() {
+  printf '%s\n' "$1"
+  echo "t3wire: failed" >&2
+  exit 254
+}
+if [ -n "$token" ]; then
+  value="$(cat "$token")"
+  printf '%s %s\n' "$name" "$value" >> "$dir/tokens"
+  if grep -qxF "$value" "$dir/rejected-tokens" 2>/dev/null; then
+    fail '{"Type":"error","Code":"unauthorized","HttpStatus":401,"Message":"The server refused the token"}'
+  fi
+fi
+if [ -s "$dir/fail-$name" ]; then
+  line="$(head -n 1 "$dir/fail-$name")"
+  tail -n +2 "$dir/fail-$name" > "$dir/fail-$name.rest"
+  mv "$dir/fail-$name.rest" "$dir/fail-$name"
+  fail "$line"
+fi
+case "$1 $2" in
+  "server get-config") cat "$dir/server-config.json" ;;
+  "shell follow-updates")
+    if [ -n "$after" ]; then exec tail -n +1 -f "$dir/shell-resume.ndjson"; fi
+    exec tail -n +1 -f "$dir/shell.ndjson" ;;
+  "thread follow-events")
+    if [ -n "$after" ]; then exec tail -n +1 -f "$dir/thread-resume.ndjson"; fi
+    if [ -f "$dir/thread-$thread.ndjson" ]; then exec tail -n +1 -f "$dir/thread-$thread.ndjson"; fi
+    exec tail -n +1 -f "$dir/thread.ndjson" ;;
+  "thread get-turn-item") cat "$dir/turn-item.json" ;;
+  "thread launch-thread")
+    [ -n "$token" ] || { echo "t3wire: a token is needed" >&2; exit 252; }
+    cat "$dir/launch-thread.json" ;;
+  "request respond-request" | "request dismiss-request" | "orchestration dispatch-command")
+    [ -n "$token" ] || { echo "t3wire: a token is needed" >&2; exit 252; }
+    case "$type" in
+      "" | message.dispatch | thread.stop | thread.archive | thread.unarchive | thread.settle \
+        | thread.unsettle | thread.visit | thread.mark-unread) ;;
+      *) echo "t3wire: --command-type $type is not one of the frontend commands" >&2; exit 252 ;;
+    esac
+    printf '{\n  "CommandId": "command-1",\n  "Result": {\n    "sequence": 300\n  }\n}\n' ;;
+  *)
+    echo "t3wire: unexpected arguments: $*" >&2
+    exit 252 ;;
+esac

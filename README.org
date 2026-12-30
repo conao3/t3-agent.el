@@ -1,0 +1,197 @@
+#+author: conao3
+#+html: <p align="center"><img src="docs/assets/banner.png" alt="t3-agent.el: Emacs frontend that follows and drives T3 Code agent threads" width="880"></p>
+#+html: <p align="center"><strong>Emacs frontend that follows and drives T3 Code agent threads</strong></p>
+#+html: <p align="center"><a href="https://elispore.conao3.com/?q=repo:conao3/t3-agent.el"><img src="https://img.shields.io/badge/elispore-t3--agent.el-c96442" alt="Elispore"></a> <a href="https://github.com/conao3/t3-agent.el/releases/latest"><img src="https://img.shields.io/github/v/release/conao3/t3-agent.el" alt="Latest release"></a> <a href="https://github.com/conao3/t3-agent.el/actions/workflows/ci.yml"><img src="https://github.com/conao3/t3-agent.el/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/t3-agent.el" alt="License: GPL-3.0-or-later"></a> <a href="t3-agent.el"><img src="https://img.shields.io/badge/Emacs-31.1%2B-7F5AB6" alt="Emacs 31.1+"></a> <a href="https://github.com/conao3/t3-agent.el/stargazers"><img src="https://img.shields.io/github/stars/conao3/t3-agent.el?style=flat" alt="GitHub stars"></a></p>
+#+html: <p align="center"><a href="#before-and-after">Before and after</a> | <a href="#install">Install</a> | <a href="#usage">Usage</a> | <a href="#safety">Safety</a> | <a href="#name">Name</a> | <a href="#license">License</a></p>
+#+html: <h1>t3-agent.el</h1>
+
+Following [[https://github.com/pingdotgg/t3code][T3 Code]] agent runs means leaving Emacs to read progress, answer approvals and questions, and paste file names and line numbers. Shell =t3 thread= calls have to poll and record your prompts as =createdBy: "agent"=. =t3-agent.el= streams and drives T3 Code v0.1.17 threads from Emacs buffers over a persistent WebSocket through [[https://github.com/conao3/rust-t3wire][t3wire]] 0.2.0+, and records what you write as yours. With T3 Code running on your machine, try it with 1 command:
+
+#+begin_src shell
+nix run github:conao3/t3-agent.el
+#+end_src
+
+#+html: <p align="center"><img src="images/thread-list.png" alt="Thread list buffer showing running, approval, done, waiting, and settled threads on 2 servers" width="820"></p>
+
+Screenshots show placeholder =example.com= data in the =modus-operandi= theme.
+
+* Before and after
+
+=t3 thread= prints the state of a thread at the moment you ask. =t3-agent.el= keeps the thread list and open threads current, and adds actions that the CLI lacks, such as answering an approval.
+
+Before (polling from a shell):
+
+#+begin_src shell
+t3 thread list --project .
+while sleep 2; do t3 thread show <thread-id>; done
+t3 thread send <thread-id> "Fix src/auth/session.rs, lines 42 to 58"
+# Open the T3 Code app to answer the approval
+#+end_src
+
+After (inside Emacs):
+
+#+begin_example
+M-x t3-agent                 ; live thread list, N jumps to a thread that needs you
+RET                          ; stream the thread, TAB opens folded work
+a                            ; answer an approval or a question
+M-x t3-agent-insert-context  ; put src/auth/session.rs:42-58 into your message
+#+end_example
+
+* Install
+
+=t3-agent.el= requires:
+
+- Emacs 31.1+
+- [[https://github.com/conao3/vow.el][vow]] 0.0.1+
+- [[https://github.com/conao3/rust-t3wire][t3wire]] 0.2.0+ on your =PATH=
+- The =t3= command of T3 Code v0.1.17 on your =PATH=, which issues access tokens
+
+Install =t3wire= with Cargo:
+
+#+begin_src shell
+cargo install t3wire --locked
+#+end_src
+
+Install =vow= and =t3-agent.el= with built-in =package-vc-install=:
+
+#+begin_src emacs-lisp
+(package-vc-install "https://github.com/conao3/vow.el")
+(package-vc-install "https://github.com/conao3/t3-agent.el")
+#+end_src
+
+Or configure both with =leaf=:
+
+#+begin_src emacs-lisp
+(leaf vow
+  :vc (:url "https://github.com/conao3/vow.el"))
+
+(leaf t3-agent
+  :vc (:url "https://github.com/conao3/t3-agent.el")
+  :commands (t3-agent
+             t3-agent-project-threads
+             t3-agent-new-thread
+             t3-agent-insert-context
+             t3-agent-send-region))
+#+end_src
+
+The default configuration finds the T3 Code server that runs on this machine. To add a server on another machine, give its URL and SSH host. This example reaches =desk= over Tailscale HTTPS:
+
+#+begin_src emacs-lisp
+(setq t3-agent-servers
+      '((:name "local")
+        (:name "desk"
+         :server-url "https://desk.example.ts.net:8443"
+         :ssh-host "desk")))
+#+end_src
+
+=t3-agent.el= runs =ssh= with =BatchMode=yes= to call =t3 auth session issue=, so =desk= must accept key or agent authentication without prompts and =t3= must be on the =PATH= of a non-interactive SSH session. Files that exist only on =desk= open through TRAMP. For a local loopback =:server-url= (such as a server on =127.0.0.1=), =t3-agent.el= issues a managed read token through =t3= without =:read-token-file=. To supply tokens yourself, set =:read-token-file= and =:operate-token-file= in place of =:ssh-host=.
+
+* Usage
+
+** Thread list
+
+=M-x t3-agent= opens the threads of all configured servers, newest first, with each status badge shown before the thread title. =M-x t3-agent-project-threads= opens only the threads of the current project.
+
+| Mark | Badge                              | Meaning                                       |
+|------+------------------------------------+-----------------------------------------------|
+| =!=  | =[Approval]=                       | Waits for your approval                       |
+| =?=  | =[Input]=, =[Action]=, =[Request]= | Waits for your answer or action               |
+| =*=  | =[Running 0:18]=                   | Runs, with the elapsed time                   |
+| =~=  | =[Waiting]=                        | Waits for another thread or a background task |
+| =@=  | =[Done]=                           | Has a result that you have not read           |
+| =x=  | =[Failed]=, =[Limited]=            | Failed, or reached a usage limit              |
+
+Settled threads appear dimmed. These keys act on the list or the row at point:
+
+| Key         | Action                                                    |
+|-------------+-----------------------------------------------------------|
+| =RET= / =o= | Open the thread / open it in another window               |
+| =N=         | Move to the next thread that needs you                    |
+| =F=         | Filter by title, project, model, tag, or ID               |
+| =p= / =H=   | Show only the current project / cycle through the servers |
+| =S= / =A=   | Show or hide settled threads / switch to archived threads |
+| =s= / =D=   | Settle or unsettle / archive or restore                   |
+| =r=         | Toggle read and unread                                    |
+| =+= / =c=   | Write the first message of a new thread                   |
+| =g= / =q=   | Reconnect / close                                         |
+
+** Thread timeline
+
+The thread buffer streams messages as the agent writes them. Work between messages folds into 1 summary line, file names and diffs are buttons, and pending requests stay at the bottom.
+
+#+html: <p align="center"><img src="images/thread.png" alt="Thread buffer showing a user message, folded work, an assistant message with file links, a diff button, and an approval card" width="820"></p>
+
+| Key             | Action                                                              |
+|-----------------+---------------------------------------------------------------------|
+| =TAB= / =S-TAB= | Fold or open the section at point / all sections                    |
+| =RET=           | Follow the button, file, diff, request, or subagent thread at point |
+| =a= / =d=       | Answer the pending request / dismiss a question                     |
+| =c=             | Write a message to the thread                                       |
+| =x=             | Quote the region, or insert a file reference, in your next message  |
+| =s=             | Stop the active run                                                 |
+| =n= / =p=       | Next / previous section                                             |
+| =M-n= / =M-p=   | Next / previous thread of the list                                  |
+| =g= / =G=       | Reconnect and catch up / read the whole thread again                |
+
+Point and the scroll position stay in place while text arrives. A window whose point is at the end of the buffer follows new output. Lists and threads support Emacs bookmarks, and =imenu= jumps between messages.
+
+** Composer and editor context
+
+=c= in a thread opens a composer for a follow-up message, and =M-x t3-agent-new-thread= opens one for a new thread in the current project. The header line shows the server, model, options, and delivery mode.
+
+=M-x t3-agent-insert-context= adds a reference such as =src/auth/session.rs:42-58= to the composer you used last, taken from the region or the current line. With a prefix argument, it adds the text as well. =M-x t3-agent-send-region= adds the reference and the text, then moves to the composer.
+
+#+html: <p align="center"><img src="images/composer.png" alt="Rust source file above a composer whose message refers to src/auth/session.rs:42-58" width="820"></p>
+
+| Key                   | Action                                                  |
+|-----------------------+---------------------------------------------------------|
+| =C-c C-c= / =C-c C-k= | Send / discard                                          |
+| =C-c C-m= / =C-c C-r= | Choose the model / a model option such as reasoning     |
+| =C-c C-q=             | Cycle the delivery mode, or project and worktree        |
+| =C-c C-o= / =C-c C-s= | Choose the project / server of a new thread             |
+| =C-c C-x=             | Insert a reference to a file that another buffer visits |
+
+While a run is active, =auto= and =queue= hold your message for the next turn, and =steer= adds it to the current turn. In a new thread, =C-c C-q= switches between the project directory and a new Git worktree.
+
+** Keybindings
+
+=t3-agent.el= binds no global keys. A starting point:
+
+#+begin_src emacs-lisp
+(keymap-global-set "C-c t t" #'t3-agent)
+(keymap-global-set "C-c t p" #'t3-agent-project-threads)
+(keymap-global-set "C-c t n" #'t3-agent-new-thread)
+(keymap-global-set "C-c t i" #'t3-agent-insert-context)
+(keymap-global-set "C-c t r" #'t3-agent-send-region)
+#+end_src
+
+** Options
+
+| Option                            | Default             | Purpose                                                             |
+|-----------------------------------+---------------------+---------------------------------------------------------------------|
+| =t3-agent-t3wire-program=         | ="t3wire"=          | Name or path of the =t3wire= executable                             |
+| =t3-agent-t3-program=             | ="t3"=              | Name or path of the =t3= executable                                 |
+| =t3-agent-servers=                | =((:name "local"))= | Servers to connect to, as a list of property lists                  |
+| =t3-agent-timeline-initial-limit= | =100=               | Items to show first from the end of a thread                        |
+| =t3-agent-auto-visit=             | =t=                 | Mark a thread as read on open or watch when an operate token exists |
+
+* Safety
+
+- *Separate tokens*: streams use an =orchestration:read= token. The first write issues an =orchestration:operate= token that expires after 12 hours. =t3-agent-auto-visit= sends =thread.visit= only when an =orchestration:operate= token already exists, so opening and reading threads does not mint an operate token.
+- *Private token files*: tokens that =t3-agent.el= issues stay in =$XDG_STATE_HOME/t3-agent/tokens= (=~/.local/state= by default) with mode 0600 in a 0700 directory. =t3wire= receives the file name, so tokens stay out of process arguments.
+- *Prompts through standard input*: messages, answers, and decline reasons do not appear in process arguments.
+- *Explicit answers*: =t3-agent.el= sends an approval only when you press its button or choose a decision with =a=.
+- *Safe retries*: sending the same message again after a lost connection reuses its command ID, so the server runs it once. The composer keeps your text until the server accepts it.
+- *Runtime mode for new threads*: threads started from the composer use =settings.defaultRuntimeMode= from =server get-config=, falling back to =full-access= (where the agent edits files and runs commands without asking). Choose a worktree with =C-c C-q= to keep edits out of your checkout.
+
+To revoke access, list the sessions with =t3 auth session list= and pass the ID of a =t3-agent-*= or =t3wire-read-*= session to =t3 auth session revoke=.
+
+* Name
+
+=t3-agent= is =t3=, the command of T3 Code, plus the agents whose threads it shows. It follows [[https://github.com/conao3/bb-agent.el][bb-agent.el]], the Emacs frontend for [[https://github.com/get-bb/bb][bb]] agent threads. The =-agent= suffix avoids 2 mix-ups: =t3= alone also suggests [[https://github.com/t3-oss/create-t3-app][Create T3 App]], a web app starter, and =t3-code= would read as an official T3 Code package.
+
+=t3-agent.el= is an unofficial project with no affiliation with T3 Code or its authors.
+
+* License
+
+GPL-3.0-or-later. See [[file:LICENSE][LICENSE]].
